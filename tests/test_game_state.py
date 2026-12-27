@@ -1,5 +1,7 @@
 """Uji headless untuk alur giliran dan aturan game Meriam Pantai."""
 
+import time
+
 from game import config
 from game.state import (
     FASE_GILIRAN_PEMAIN,
@@ -96,3 +98,27 @@ def test_mode_endless_gelombang_tak_terbatas_dan_kapal_mendekat_realtime() -> No
     state.kapal_hidup[0].x = config.BATAS_PANTAI_KALAH_M + 0.5
     state.update(1.0)
     assert state.fase == FASE_KALAH
+
+
+def test_monte_carlo_latar_tidak_memblokir_dan_ikut_posisi_target() -> None:
+    state = GameState(seed_awal=10, mode_endless=True)
+    state.update(1 / 60)
+    tenggat = time.monotonic() + 3.0
+    mc = state.ambil_monte_carlo()
+    while mc is None and time.monotonic() < tenggat:
+        time.sleep(0.005)
+        state.update(1 / 60)
+        mc = state.ambil_monte_carlo()
+    assert mc is not None
+    assert mc.n_sampel == 100
+
+    # Menggeser target tidak perlu simulasi ulang; peluang dihitung ulang dari titik jatuh yang sama.
+    target = state.target_aktif
+    target.x = mc.titik_jatuh[0]
+    mc_baru = state.ambil_monte_carlo()
+    assert mc_baru is not None
+    assert mc_baru.n_kena >= 1
+    assert set(mc_baru.titik_jatuh) == set(mc.titik_jatuh)
+
+    if state._mc_eksekutor is not None:
+        state._mc_eksekutor.shutdown(wait=True)

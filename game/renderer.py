@@ -28,6 +28,30 @@ class InteraktifRect:
     fokus_bisa: bool = True
 
 
+class _FontCache:
+    """Cache surface teks per (font, teks, warna) agar pygame tidak render glyph tiap frame."""
+
+    def __init__(self, font: pygame.font.Font) -> None:
+        self._font = font
+        self._cache: dict[tuple, pygame.Surface] = {}
+
+    def render(self, teks: str, antialias: bool, warna: tuple[int, int, int], latar=None) -> pygame.Surface:
+        kunci = (teks, antialias, warna, latar)
+        surf = self._cache.get(kunci)
+        if surf is None:
+            if len(self._cache) >= 512:
+                self._cache.clear()
+            if latar is None:
+                surf = self._font.render(teks, antialias, warna)
+            else:
+                surf = self._font.render(teks, antialias, warna, latar)
+            self._cache[kunci] = surf
+        return surf
+
+    def __getattr__(self, nama: str):
+        return getattr(self._font, nama)
+
+
 class Renderer:
     """Menggambar medan tempur pantai, visualisasi 4 modul numerik, dan konsol taktis interaktif."""
 
@@ -58,16 +82,16 @@ class Renderer:
         self.tooltip_aktif = ""
 
     def _siapkan_font(self) -> None:
-        self.font_display = pygame.font.SysFont("georgia", 32, bold=True)
-        self.font_judul = pygame.font.SysFont("georgia", 21, bold=True)
-        self.font_ui_besar = pygame.font.SysFont("segoeui", 16, bold=True)
-        self.font_ui = pygame.font.SysFont("segoeui", 14, bold=True)
-        self.font_ui_reg = pygame.font.SysFont("segoeui", 13)
-        self.font_ui_kecil = pygame.font.SysFont("segoeui", 12)
+        self.font_display = _FontCache(pygame.font.SysFont("georgia", 32, bold=True))
+        self.font_judul = _FontCache(pygame.font.SysFont("georgia", 21, bold=True))
+        self.font_ui_besar = _FontCache(pygame.font.SysFont("segoeui", 16, bold=True))
+        self.font_ui = _FontCache(pygame.font.SysFont("segoeui", 14, bold=True))
+        self.font_ui_reg = _FontCache(pygame.font.SysFont("segoeui", 13))
+        self.font_ui_kecil = _FontCache(pygame.font.SysFont("segoeui", 12))
         # Monospace hanya dipakai pada angka telemetri agar digit tabular tidak bergeser saat diseret (R-06)
-        self.font_mono_besar = pygame.font.SysFont("consolas", 24, bold=True)
-        self.font_mono = pygame.font.SysFont("consolas", 14, bold=True)
-        self.font_mono_kecil = pygame.font.SysFont("consolas", 12)
+        self.font_mono_besar = _FontCache(pygame.font.SysFont("consolas", 24, bold=True))
+        self.font_mono = _FontCache(pygame.font.SysFont("consolas", 14, bold=True))
+        self.font_mono_kecil = _FontCache(pygame.font.SysFont("consolas", 12))
 
     def perbarui_layar(self, screen: pygame.Surface) -> None:
         self.screen = screen
@@ -829,6 +853,12 @@ class Renderer:
         # Pivot 20 px di atas landasan, pangkal laras 5 px di atas pivot, 44 px + rem moncong 10 px.
         return (gx + ux * 54.0, gy - 25.0 + uy * 54.0)
 
+    def _offset_laras_layar(self, x0: float, arah_x: float, arah_y: float) -> tuple[float, float]:
+        """Vektor geser layar dari titik awal dunia ke ujung laras (dihitung sekali per lintasan)."""
+        gx, gy = self.vp.ke_layar(x0, 0.0)
+        mx, my = self._muzzle_layar(x0, arah_x, arah_y)
+        return (mx - gx, my - gy)
+
     def _ke_layar_titik(
         self,
         x0: float,
@@ -842,10 +872,9 @@ class Renderer:
         px, py = self.vp.ke_layar(x_m, y_m)
         sisa = max(0.0, min(1.0, 1.0 - fraksi))
         if sisa > 0.0:
-            gx, gy = self.vp.ke_layar(x0, 0.0)
-            mx, my = self._muzzle_layar(x0, arah_x, arah_y)
-            px += (mx - gx) * sisa
-            py += (my - gy) * sisa
+            dx_l, dy_l = self._offset_laras_layar(x0, arah_x, arah_y)
+            px += dx_l * sisa
+            py += dy_l * sisa
         return (px, py)
 
     def _gambar_jejak_dan_prediksi(
@@ -856,23 +885,26 @@ class Renderer:
         oy: int,
     ) -> None:
         vp = self.vp
+        ke_layar = vp.ke_layar
 
         # Jejak tembakan terakhir (putus-putus putih halus agar bisa dibandingkan dengan prediksi)
         if len(state.jejak_terakhir) >= 2:
             jejak = state.jejak_terakhir
             x0, ax, ay = self._arah_awal_lintasan(jejak)
+            dx_l, dy_l = self._offset_laras_layar(x0, ax, ay)
             n_jejak = len(jejak)
             titik_l: list[tuple[float, float]] = []
             for i in range(0, n_jejak, 3):
-                px, py = self._ke_layar_titik(x0, ax, ay, jejak[i][0], jejak[i][1], i / (n_jejak - 1))
-                titik_l.append((px + ox, py + oy))
+                px, py = ke_layar(jejak[i][0], jejak[i][1])
+                sisa = 1.0 - i / (n_jejak - 1)
+                titik_l.append((px + dx_l * sisa + ox, py + dy_l * sisa + oy))
             for i in range(0, len(titik_l) - 1, 2):
                 p1 = titik_l[i]
                 p2 = titik_l[i + 1]
                 if vp.top_bar_h <= p1[1] <= vp.garis_air_y + 4:
                     pygame.draw.line(self.screen, (238, 242, 244), p1, p2, 1)
             if state.x_jatuh_terakhir is not None:
-                px_last, py_last = vp.ke_layar(state.x_jatuh_terakhir, 0.0)
+                px_last, py_last = ke_layar(state.x_jatuh_terakhir, 0.0)
                 px_last += ox
                 py_last += oy
                 pygame.draw.line(self.screen, (238, 242, 244), (px_last - 4, py_last - 4), (px_last + 4, py_last + 4), 2)
@@ -883,30 +915,37 @@ class Renderer:
 
         lintasan, x_pred, t_pred, y_puncak = state.ambil_info_prediksi()
         x0, ax, ay = self._arah_awal_lintasan(lintasan)
+        dx_l, dy_l = self._offset_laras_layar(x0, ax, ay)
         n_lintasan = len(lintasan)
+        pembagi = n_lintasan - 1
         # Kurva prediksi RK4 + Lagrange (garis putus-putus kuningan kontras dgn outline gelap)
         titik_puncak: tuple[float, float, float] | None = None
         y_tertinggi = -1.0
         for i in range(0, n_lintasan - 2, 3):
             x_m, y_m = lintasan[i]
-            fraksi = i / (n_lintasan - 1)
+            fraksi = i / pembagi
             if y_m > y_tertinggi:
                 y_tertinggi = y_m
                 titik_puncak = (x_m, y_m, fraksi)
-            p1 = self._ke_layar_titik(x0, ax, ay, x_m, y_m, fraksi)
-            j = min(n_lintasan - 1, i + 1)
-            p2 = self._ke_layar_titik(x0, ax, ay, lintasan[j][0], lintasan[j][1], j / (n_lintasan - 1))
-            p1 = (p1[0] + ox, p1[1] + oy)
-            p2 = (p2[0] + ox, p2[1] + oy)
+            p1x, p1y = ke_layar(x_m, y_m)
+            sisa1 = 1.0 - fraksi
+            p1 = (p1x + dx_l * sisa1 + ox, p1y + dy_l * sisa1 + oy)
+            j = min(pembagi, i + 1)
+            x2_m, y2_m = lintasan[j]
+            p2x, p2y = ke_layar(x2_m, y2_m)
+            sisa2 = 1.0 - j / pembagi
+            p2 = (p2x + dx_l * sisa2 + ox, p2y + dy_l * sisa2 + oy)
             if 0 <= p1[0] <= vp.lebar and vp.top_bar_h <= p1[1] <= vp.garis_air_y:
                 pygame.draw.line(self.screen, config.WARNA_PANEL, p1, p2, 4)
                 pygame.draw.line(self.screen, config.WARNA_BRASS_TERANG, p1, p2, 2)
 
         # Penanda titik puncak lintasan (apex)
         if titik_puncak is not None and y_puncak > 12.0:
-            apx, apy = self._ke_layar_titik(x0, ax, ay, *titik_puncak)
-            apx += ox
-            apy += oy
+            x_pk, y_pk, frac_pk = titik_puncak
+            apx, apy = ke_layar(x_pk, y_pk)
+            sisa_pk = 1.0 - frac_pk
+            apx += dx_l * sisa_pk + ox
+            apy += dy_l * sisa_pk + oy
             if vp.top_bar_h + 18 < apy < vp.garis_air_y - 24 and 40 < apx < vp.lebar - 110:
                 pygame.draw.circle(self.screen, config.WARNA_PANEL, (apx, apy), 5)
                 pygame.draw.circle(self.screen, config.WARNA_BRASS_TERANG, (apx, apy), 3)
@@ -1314,7 +1353,8 @@ class Renderer:
     def _gambar_banner_gelombang(self, teks: str, waktu_sisa: float) -> None:
         vp = self.vp
         alpha = int(235 * min(1.0, waktu_sisa * 1.4))
-        surf_t = self.font_judul.render(teks, True, config.WARNA_BRASS_TERANG)
+        # Salin karena set_alpha di bawah mengubah surface; surface font di-cache dan dipakai ulang.
+        surf_t = self.font_judul.render(teks, True, config.WARNA_BRASS_TERANG).copy()
         bw = surf_t.get_width() + 40
         bh = surf_t.get_height() + 18
         bx = (vp.lebar - bw) // 2

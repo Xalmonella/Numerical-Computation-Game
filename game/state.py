@@ -4,6 +4,7 @@ import json
 import math
 from pathlib import Path
 import random
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Callable
 
 from numerik import (
@@ -104,8 +105,13 @@ class GameState:
         self._cache_x_prediksi = 0.0
         self._cache_t_prediksi = 0.0
         self._cache_ypuncak_prediksi = 0.0
-        self._cache_kunci_mc: tuple | None = None
-        self._cache_mc: HasilMonteCarlo | None = None
+        self._mc_dasar: HasilMonteCarlo | None = None
+        self._mc_kunci_dasar: tuple | None = None
+        self._mc_future: Future | None = None
+        self._mc_kunci_future: tuple | None = None
+        self._mc_eksekutor: ThreadPoolExecutor | None = None
+        self._mc_kunci_terlihat: tuple | None = None
+        self._mc_stabil_dt = 10.0
 
         self.mulai_level(0)
 
@@ -347,7 +353,6 @@ class GameState:
 
     def _invalidate_cache(self) -> None:
         self._cache_kunci_prediksi = None
-        self._cache_kunci_mc = None
 
     def set_sudut(self, sudut_deg: float) -> None:
         baru = max(config.SUDUT_MIN_DEG, min(config.SUDUT_MAKS_DEG, sudut_deg))
@@ -374,7 +379,6 @@ class GameState:
         hidup = self.kapal_hidup
         if hidup:
             self.indeks_target_kapal = (self.indeks_target_kapal + 1) % len(hidup)
-            self._cache_kunci_mc = None
 
     def pilih_target_id(self, id_kapal: int) -> bool:
         hidup = self.kapal_hidup
@@ -382,7 +386,6 @@ class GameState:
             if k.id_kapal == id_kapal:
                 if self.indeks_target_kapal != idx:
                     self.indeks_target_kapal = idx
-                    self._cache_kunci_mc = None
                 return True
         return False
 
@@ -426,38 +429,81 @@ class GameState:
         lintasan, x_pred, _, _ = self.ambil_info_prediksi()
         return (lintasan, x_pred)
 
+    def _kunci_dasar_mc(self) -> tuple:
+        """Kunci simulasi MC; posisi target tidak ikut karena hanya memengaruhi klasifikasi kena."""
+        return (
+            self.x_meriam,
+            round(self.sudut_deg, 3),
+            round(self.v0, 3),
+            self.jumlah_sampel_mc,
+            self._ambil_seed_mc(),
+            tuple(sorted(self.data_angin_suar.items())),
+        )
+
+    def _proses_mc(self) -> None:
+        kunci = self._kunci_dasar_mc()
+        if self._mc_future is not None:
+            if not self._mc_future.done():
+                return
+            future = self._mc_future
+            kunci_future = self._mc_kunci_future
+            self._mc_future = None
+            self._mc_kunci_future = None
+            try:
+                hasil = future.result()
+            except Exception:
+                hasil = None
+            if hasil is not None and kunci_future == kunci:
+                self._mc_dasar = hasil
+                self._mc_kunci_dasar = kunci_future
+                return
+        if self._mc_dasar is not None and self._mc_kunci_dasar == kunci:
+            return
+        # Tunda simulasi sampai sudut/kecepatan berhenti berubah agar drag tidak memicu hitung tiap frame.
+        if self._mc_dasar is not None and self._mc_stabil_dt < 0.08:
+            return
+        if self._mc_eksekutor is None:
+            self._mc_eksekutor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mc-meriam")
+        self._mc_kunci_future = kunci
+        self._mc_future = self._mc_eksekutor.submit(
+            simulasi_monte_carlo,
+            self.v0,
+            math.radians(self.sudut_deg),
+            0.0,
+            self.fungsi_angin_prediksi,
+            n_sampel=self.jumlah_sampel_mc,
+            seed=self._ambil_seed_mc(),
+            sigma_w=config.SIGMA_ANGIN,
+            sigma_v=config.SIGMA_V0,
+            h=config.H_SIMULASI_MC,
+            radius_kena=config.RADIUS_KENA_KAPAL,
+            x_awal=self.x_meriam,
+        )
+
     def ambil_monte_carlo(self) -> HasilMonteCarlo | None:
         target = self.target_aktif
         if target is None:
             return None
-        # Kuantisasi target.x ke 1.0 m di mode real-time agar MC tetap responsif di 60 FPS
-        x_kunci = round(target.x, 0) if self.mode_endless else round(target.x, 3)
-        kunci = (
-            self.x_meriam,
-            round(self.sudut_deg, 3),
-            round(self.v0, 3),
-            target.id_kapal,
-            x_kunci,
-            self.jumlah_sampel_mc,
-            tuple(sorted(self.data_angin_suar.items())),
-            self._ambil_seed_mc(),
+        self._proses_mc()
+        dasar = self._mc_dasar
+        if dasar is None:
+            return None
+        # Titik jatuh hanya bergantung pada tembakan/angin; posisi target cukup untuk menghitung kena.
+        n_kena = sum(
+            1
+            for x_jatuh in dasar.titik_jatuh
+            if abs(x_jatuh - target.x) <= config.RADIUS_KENA_KAPAL
         )
-        if kunci != self._cache_kunci_mc or self._cache_mc is None:
-            self._cache_mc = simulasi_monte_carlo(
-                v0=self.v0,
-                theta_rad=math.radians(self.sudut_deg),
-                pusat_kapal=target.x,
-                fungsi_angin=self.fungsi_angin_prediksi,
-                n_sampel=self.jumlah_sampel_mc,
-                seed=self._ambil_seed_mc(),
-                sigma_w=config.SIGMA_ANGIN,
-                sigma_v=config.SIGMA_V0,
-                h=config.H_SIMULASI_MC,
-                radius_kena=config.RADIUS_KENA_KAPAL,
-                x_awal=self.x_meriam,
-            )
-            self._cache_kunci_mc = kunci
-        return self._cache_mc
+        n_sampel = dasar.n_sampel
+        p_hat = n_kena / n_sampel
+        return HasilMonteCarlo(
+            peluang=p_hat,
+            se=math.sqrt(p_hat * (1.0 - p_hat) / n_sampel),
+            n_kena=n_kena,
+            n_sampel=n_sampel,
+            titik_jatuh=dasar.titik_jatuh,
+            seed=dasar.seed,
+        )
 
     def tembak_pemain(self) -> bool:
         if self.fase != FASE_GILIRAN_PEMAIN or self.poin_aksi < config.BIAYA_TEMBAK:
@@ -530,7 +576,6 @@ class GameState:
 
         self.poin_aksi -= config.BIAYA_TAMBAH_SAMPEL
         self.indeks_sampel_mc += 1
-        self._cache_kunci_mc = None
         self.log.tambah(f"Sampel Monte Carlo naik ke N={self.jumlah_sampel_mc}.")
         return True
 
@@ -759,6 +804,14 @@ class GameState:
         self._invalidate_cache()
 
     def update(self, dt: float, jeda_realtime: bool = False) -> None:
+        kunci_mc = self._kunci_dasar_mc()
+        if kunci_mc == self._mc_kunci_terlihat:
+            self._mc_stabil_dt = min(1.0, self._mc_stabil_dt + dt)
+        else:
+            self._mc_kunci_terlihat = kunci_mc
+            self._mc_stabil_dt = 0.0
+        self._proses_mc()
+
         if self.waktu_banner > 0.0:
             self.waktu_banner = max(0.0, self.waktu_banner - dt)
 

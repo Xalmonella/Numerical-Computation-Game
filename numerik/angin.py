@@ -39,6 +39,32 @@ def interpolasi_lagrange(
     return hasil
 
 
+def _koefisien_lagrange(titik: list[tuple[float, float]], skala: float) -> list[float]:
+    """Koefisien polinom Lagrange (pangkat naik) dalam variabel t = y / skala."""
+    n = len(titik)
+    koef = [0.0] * n
+    for i, (y_i, w_i) in enumerate(titik):
+        ti = y_i / skala
+        basis = [1.0]
+        penyebut = 1.0
+        for j, (y_j, _) in enumerate(titik):
+            if i == j:
+                continue
+            if y_i - y_j == 0.0:
+                raise ValueError(f"Ketinggian titik ukur duplikat: {y_i}.")
+            tj = y_j / skala
+            penyebut *= ti - tj
+            baru = [0.0] * (len(basis) + 1)
+            for derajat, c in enumerate(basis):
+                baru[derajat] -= c * tj
+                baru[derajat + 1] += c
+            basis = baru
+        faktor = w_i / penyebut
+        for derajat, c in enumerate(basis):
+            koef[derajat] += c * faktor
+    return koef
+
+
 def buat_fungsi_angin_lagrange(
     data_angin: Mapping[float, float],
     batas_bawah: float | None = 0.0,
@@ -46,12 +72,30 @@ def buat_fungsi_angin_lagrange(
 ) -> Callable[[float], float]:
     # Salin ke dict float supaya pembaruan data suar di luar tidak diam-diam mengubah snapshot ini.
     salinan = {float(k): float(v) for k, v in data_angin.items()}
-    return lambda y: interpolasi_lagrange(
-        y,
-        salinan,
-        batas_bawah=batas_bawah,
-        batas_atas=batas_atas,
-    )
+    if not salinan:
+        return lambda y: interpolasi_lagrange(
+            y,
+            salinan,
+            batas_bawah=batas_bawah,
+            batas_atas=batas_atas,
+        )
+
+    skala = 160.0
+    koef = tuple(_koefisien_lagrange(sorted(salinan.items()), skala))
+
+    def angin(y: float) -> float:
+        y_eval = y
+        if batas_bawah is not None and y_eval < batas_bawah:
+            y_eval = batas_bawah
+        if batas_atas is not None and y_eval > batas_atas:
+            y_eval = batas_atas
+        t = y_eval / skala
+        hasil = 0.0
+        for c in reversed(koef):
+            hasil = hasil * t + c
+        return hasil
+
+    return angin
 
 
 def profil_angin_uji(y: float) -> float:

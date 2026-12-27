@@ -165,6 +165,8 @@ def _sinkronkan_efek(state: GameState, effects: EffectsSystem, audio: AudioManag
 
 
 def main() -> None:
+    # Giliran GIL 1 ms supaya thread Monte Carlo latar cepat menyerahkan CPU ke loop render.
+    sys.setswitchinterval(0.001)
     pygame.init()
     screen = pygame.display.set_mode(
         (config.LEBAR_LAYAR, config.TINGGI_LAYAR),
