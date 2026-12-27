@@ -1,0 +1,3 @@
+konfigurasi,jumlah_titik,galat_rata_ms,galat_maks_ms,x_pred_m,selisih_x_m
+n=3,3,1.126,2.775,163.290,8.106
+n=5,5,0.055,0.189,171.739,0.343

@@ -1,0 +1,22 @@
+=== Percobaan Modul 7: Langkah waktu h pada Euler ===
+Tetap: Euler, v0=60 m/s, theta=45 deg, w=-10 m/s, k=0.15 1/s, kapal=170.5 m
+Acuan analitik: x=159.825 m, t=7.332 s
+  h=0.1  -> x=161.281 m | galat=1.457 m | langkah=74 | kena=True
+  h=0.02 -> x=160.116 m | galat=0.292 m | langkah=368 | kena=False
+
+=== Percobaan Modul 8: Jumlah titik ukur n pada Lagrange ===
+Tetap: profil w_uji(y) [0..160 m], v0=80 m/s, theta=60 deg | x_asli=171.396 m
+  n=3 (0, 80, 160 m) -> galat_rata=1.126 m/s | galat_maks=2.775 m/s | x_pred=163.290 m | selisih_x=8.106 m
+  n=5 (0, 40, 80, 120, 160 m) -> galat_rata=0.055 m/s | galat_maks=0.189 m/s | x_pred=171.739 m | selisih_x=0.343 m
+
+=== Percobaan Modul 9: Jumlah sampel N pada Monte Carlo ===
+Tetap: v0=60 m/s, theta=45 deg, w=-10 m/s, sigma_w=4, sigma_v=0, kapal=165 m, 30 seed
+  N=100  -> galat_rata=0.0355 | stdev=0.0434 | waktu_rata=14.27 ms | rentang_tampil=50.0%..67.0%
+  N=2000 -> galat_rata=0.0087 | stdev=0.0106 | waktu_rata=288.60 ms | rentang_tampil=54.8%..58.8%
+
+=== Percobaan Modul 10: Laju belajar alpha pada Gradient Descent ===
+Tetap: v0=70 m/s, angin searah 10 m/s, d=180 m, theta0=12 deg, 10 iterasi
+  Kapal 1 (alpha=0.005) -> iter pertama |meleset|<=5 m: 4
+    meleset (m): -13.42, -9.47, -6.80, -4.93, -3.60, -2.63, -1.93, -1.42, -1.04, -0.76
+  Kapal 2 (alpha=0.03) -> iter pertama |meleset|<=5 m: 2
+    meleset (m): +14.10, -4.58, +2.69, -1.20, +0.73, -0.28, +0.23, -0.03, +0.11, +0.04
