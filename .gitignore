@@ -3,3 +3,8 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 game/.highscore.json
+game/.highscore.tmp
+anti-slop/
+.antislop*/
+*.tmp
+*.log

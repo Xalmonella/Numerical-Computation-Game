@@ -11,8 +11,8 @@ Tetap: profil w_uji(y) [0..160 m], v0=80 m/s, theta=60 deg | x_asli=171.396 m
 
 === Percobaan Modul 9: Jumlah sampel N pada Monte Carlo ===
 Tetap: v0=60 m/s, theta=45 deg, w=-10 m/s, sigma_w=4, sigma_v=0, kapal=165 m, 30 seed
-  N=100  -> galat_rata=0.0355 | stdev=0.0434 | waktu_rata=14.27 ms | rentang_tampil=50.0%..67.0%
-  N=2000 -> galat_rata=0.0087 | stdev=0.0106 | waktu_rata=288.60 ms | rentang_tampil=54.8%..58.8%
+  N=100  -> galat_rata=0.0355 | stdev=0.0434 | waktu_rata=12.78 ms | rentang_tampil=50.0%..67.0%
+  N=2000 -> galat_rata=0.0087 | stdev=0.0106 | waktu_rata=248.29 ms | rentang_tampil=54.8%..58.8%
 
 === Percobaan Modul 10: Laju belajar alpha pada Gradient Descent ===
 Tetap: v0=70 m/s, angin searah 10 m/s, d=180 m, theta0=12 deg, 10 iterasi

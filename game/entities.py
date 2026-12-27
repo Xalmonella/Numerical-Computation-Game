@@ -3,6 +3,26 @@
 from dataclasses import dataclass, field
 
 
+@dataclass(frozen=True)
+class SpesifikasiKapal:
+    """Profil taktis tiap kelas kapal perang Armada Normandy 1944."""
+
+    jenis: int
+    kode: str
+    nama: str
+    hp_dasar: int
+    faktor_kecepatan: float
+    interval_tembak: float
+    alpha_gd: float
+    damage_langsung: int
+    damage_dekat: int
+    jumlah_salvo: int
+    radius_kena: float
+    hadiah_dana: int
+    hadiah_skor: int
+    v0: float = 68.0
+
+
 @dataclass
 class Kapal:
     id_kapal: int
@@ -13,24 +33,23 @@ class Kapal:
     hp: int
     hp_maks: int
     v0: float
+    kode_kelas: str = "LCT"
+    nama_kelas: str = "Pendarat"
+    faktor_kecepatan: float = 1.0
+    damage_langsung: int = 25
+    damage_dekat: int = 12
+    jumlah_salvo: int = 1
+    radius_kena: float = 10.0
+    hadiah_dana: int = 90
+    hadiah_skor: int = 250
     gradien_terakhir: float = 0.0
     meleset_terakhir: float | None = None
     riwayat_sudut_deg: list[float] = field(default_factory=list)
     riwayat_meleset: list[float] = field(default_factory=list)
     x_jatuh_terakhir: float | None = None
-    x_visual: float | None = None
-
-    def __post_init__(self) -> None:
-        if self.x_visual is None:
-            self.x_visual = self.x
-
-    @property
-    def x_tampil(self) -> float:
-        return self.x if self.x_visual is None else self.x_visual
-
-    @property
-    def sedang_maju(self) -> bool:
-        return self.x_visual is not None and abs(self.x_visual - self.x) > 0.35
+    cooldown_tembak: float = 6.5
+    interval_tembak: float = 7.5
+    belum_muncul: bool = True
 
     @property
     def hidup(self) -> bool:
@@ -52,6 +71,9 @@ class PeluruAnimasi:
     kecepatan_putar: float = 1.6
     selesai: bool = False
     id_kapal: int | None = None
+    damage_langsung: int = 25
+    damage_dekat: int = 12
+    nama_kapal: str = ""
 
     def progres(self) -> float:
         return min(1.0, (self.waktu_berjalan * self.kecepatan_putar) / max(self.t_jatuh, 0.05))
@@ -87,7 +109,7 @@ class SuarAnimasi:
 class EfekEvent:
     """Sinyal ringan dari GameState ke renderer/audio tanpa mengikat state ke Pygame."""
 
-    tipe: str  # "tembak_pemain", "tembak_kapal", "kena_kapal", "tenggelam", "laut", "kena_benteng", "suar", "pindah", "menang", "kalah"
+    tipe: str  # "tembak_pemain", "tembak_kapal", "kena_kapal", "tenggelam", "laut", "kena_benteng", "suar", "pindah", "menang", "kalah", "kapal_muncul"
     x: float = 0.0
     y: float = 0.0
     label: str = ""

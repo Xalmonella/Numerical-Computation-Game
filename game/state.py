@@ -1,10 +1,8 @@
-"""Pengatur alur giliran, mode kampanye 3 level, dan mode bertahan tanpa batas (Normandy Endless)."""
+"""Pengatur alur mode bertahan tanpa batas (Normandy Endless)."""
 
-import json
-import math
-from pathlib import Path
-import random
 from concurrent.futures import Future, ThreadPoolExecutor
+import math
+import random
 from typing import Callable
 
 from numerik import (
@@ -21,45 +19,99 @@ from numerik import (
 )
 
 from . import config
-from .entities import EfekEvent, Kapal, PeluruAnimasi, RiwayatLog, SuarAnimasi
+from .entities import EfekEvent, Kapal, PeluruAnimasi, RiwayatLog, SpesifikasiKapal, SuarAnimasi
+from .scores import (
+    DataSkor,
+    catat_sesi_skor,
+    hapus_riwayat_skor,
+    muat_data_skor,
+    perbarui_rekor_langsung,
+)
 
 FASE_GILIRAN_PEMAIN = "GILIRAN_PEMAIN"
-FASE_ANIMASI_PEMAIN = "ANIMASI_PEMAIN"
-FASE_ANIMASI_KAPAL = "ANIMASI_KAPAL"
-FASE_MENANG_LEVEL = "MENANG_LEVEL"
-FASE_MENANG_GAME = "MENANG_GAME"
 FASE_KALAH = "KALAH"
 
-_FILE_REKOR = Path(__file__).resolve().parent / ".highscore.json"
+BIAYA_PERBAIKI_BENTENG = 75
+JUMLAH_PERBAIKI_BENTENG = 25
+BIAYA_SAMPEL_MC_ENDLESS = 40
+COOLDOWN_SUAR_ENDLESS = 4.0
+INTERVAL_GANTI_ANGIN_ENDLESS = 22.0
+LEVEL_MERIAM_MAKS = 3
 
-
-def _muat_rekor() -> int:
-    try:
-        if _FILE_REKOR.exists():
-            data = json.loads(_FILE_REKOR.read_text(encoding="utf-8"))
-            val = int(data.get("rekor", 0))
-            return max(0, val)
-    except Exception:
-        pass
-    return 0
-
-
-def _simpan_rekor(rekor: int) -> None:
-    try:
-        _FILE_REKOR.write_text(json.dumps({"rekor": int(rekor)}), encoding="utf-8")
-    except Exception:
-        pass
+# 4 Kelas Kapal Perang Armada Normandy 1944 dengan kekuatan & peran taktis berbeda
+SPESIFIKASI_KAPAL: dict[int, SpesifikasiKapal] = {
+    1: SpesifikasiKapal(
+        jenis=1,
+        kode="LCT",
+        nama="Pendarat LCT",
+        hp_dasar=65,
+        faktor_kecepatan=1.00,
+        interval_tembak=7.6,
+        alpha_gd=ALPHA_KAPAL_1,
+        damage_langsung=18,
+        damage_dekat=9,
+        jumlah_salvo=1,
+        radius_kena=10.0,
+        hadiah_dana=85,
+        hadiah_skor=240,
+        v0=config.V0_KAPAL,
+    ),
+    2: SpesifikasiKapal(
+        jenis=2,
+        kode="DD",
+        nama="Perusak",
+        hp_dasar=85,
+        faktor_kecepatan=1.24,
+        interval_tembak=5.8,
+        alpha_gd=ALPHA_KAPAL_2,
+        damage_langsung=22,
+        damage_dekat=11,
+        jumlah_salvo=1,
+        radius_kena=10.5,
+        hadiah_dana=125,
+        hadiah_skor=340,
+        v0=config.V0_KAPAL + 1.5,
+    ),
+    3: SpesifikasiKapal(
+        jenis=3,
+        kode="CA",
+        nama="Penjelajah",
+        hp_dasar=135,
+        faktor_kecepatan=0.86,
+        interval_tembak=6.5,
+        alpha_gd=0.012,
+        damage_langsung=30,
+        damage_dekat=15,
+        jumlah_salvo=1,
+        radius_kena=12.0,
+        hadiah_dana=175,
+        hadiah_skor=480,
+        v0=config.V0_KAPAL + 2.5,
+    ),
+    4: SpesifikasiKapal(
+        jenis=4,
+        kode="BB",
+        nama="Battleship",
+        hp_dasar=210,
+        faktor_kecepatan=0.68,
+        interval_tembak=7.4,
+        alpha_gd=0.022,
+        damage_langsung=24,
+        damage_dekat=12,
+        jumlah_salvo=2,
+        radius_kena=14.0,
+        hadiah_dana=260,
+        hadiah_skor=720,
+        v0=config.V0_KAPAL + 3.5,
+    ),
+}
 
 
 class GameState:
-    def __init__(self, seed_awal: int = 101, mode_endless: bool = False) -> None:
+    def __init__(self, seed_awal: int = 101) -> None:
         self.seed_awal = seed_awal
         self.seed_counter = seed_awal
-        self.mode_endless = mode_endless
-        self.level_indeks = 0
         self.gelombang = 1
-        self.giliran = 1
-        self.poin_aksi = config.POIN_AKSI_MAKS
         self.ketahanan_benteng = config.KETAHANAN_BENTENG_MAKS
         self.indeks_pos_meriam = 0
 
@@ -75,22 +127,36 @@ class GameState:
         self.data_angin_lama = False
 
         self.kapal_list: list[Kapal] = []
-        self.antrean_kapal: list[int] = []
-        self.animasi_peluru: PeluruAnimasi | None = None
+        self.peluru_aktif: list[PeluruAnimasi] = []
         self.animasi_suar: SuarAnimasi | None = None
         self.jejak_terakhir: list[tuple[float, float]] = []
         self.x_jatuh_terakhir: float | None = None
         self.titik_ledak: tuple[float, float, str] | None = None
         self.waktu_ledak = 0.0
 
-        # Skor & progres gaya survival tanpa batas (Chrome Dino)
+        # Mekanik real-time Endless: cooldown 2 meriam (P1/P2), suar, angin, spawn satu-per-satu, dana perbaikan & upgrade
+        self.cooldown_meriam: list[float] = [0.0, 0.0]
+        self.cooldown_suar: float = 0.0
+        self.waktu_ganti_angin: float = INTERVAL_GANTI_ANGIN_ENDLESS
+        self.waktu_spawn_kapal: float = 5.5
+        self._id_kapal_berikut: int = 1
+        self._jenis_terakhir: int = 0
+        self._kapal_gelombang_ini: int = 0
+        self.uang: int = 60
+        self.level_meriam: int = 1
+
+        # Skor, rekor tertinggi, & riwayat berbasis waktu
         self.skor = 0
-        self.rekor_tertinggi = _muat_rekor()
+        self.data_skor: DataSkor = muat_data_skor()
+        self.rekor_tertinggi = self.data_skor.rekor
+        self.rekor_waktu = self.data_skor.rekor_waktu
+        self.pecah_rekor_sesi = False
+        self._skor_sesi_tercatat = False
         self.kapal_tenggelam_total = 0
         self.banner_gelombang = ""
         self.waktu_banner = 0.0
 
-        # Statistik nyata selama sesi level/game
+        # Statistik nyata selama sesi
         self.tembakan_pemain = 0
         self.kena_pemain = 0
         self.suar_diluncurkan = 0
@@ -105,15 +171,13 @@ class GameState:
         self._cache_x_prediksi = 0.0
         self._cache_t_prediksi = 0.0
         self._cache_ypuncak_prediksi = 0.0
-        self._mc_dasar: HasilMonteCarlo | None = None
-        self._mc_kunci_dasar: tuple | None = None
-        self._mc_future: Future | None = None
-        self._mc_kunci_future: tuple | None = None
+        self._cache_kunci_mc: tuple | None = None
+        self._cache_mc: HasilMonteCarlo | None = None
         self._mc_eksekutor: ThreadPoolExecutor | None = None
-        self._mc_kunci_terlihat: tuple | None = None
-        self._mc_stabil_dt = 10.0
+        self._mc_future: Future[HasilMonteCarlo] | None = None
+        self._mc_kunci_diproses: tuple | None = None
 
-        self.mulai_level(0)
+        self.mulai_gelombang_baru()
 
     @property
     def x_meriam(self) -> float:
@@ -128,39 +192,55 @@ class GameState:
         return KETINGGIAN_SUAR[self.indeks_suar]
 
     @property
-    def nama_level(self) -> str:
-        if self.mode_endless:
-            return f"Gelombang {self.gelombang}"
-        return config.DAFTAR_LEVEL[self.level_indeks][0]
+    def cooldown_maks_meriam(self) -> float:
+        """Durasi isi ulang/pendinginan laras per pos (berkurang saat meriam di-upgrade)."""
+        return max(2.2, 4.6 - (self.level_meriam - 1) * 0.65)
 
     @property
-    def total_level(self) -> int:
-        return len(config.DAFTAR_LEVEL)
+    def cooldown_meriam_aktif(self) -> float:
+        return self.cooldown_meriam[self.indeks_pos_meriam]
+
+    @property
+    def damage_pemain_aktif(self) -> int:
+        return config.DAMAGE_PEMAIN + (self.level_meriam - 1) * 15
+
+    @property
+    def biaya_upgrade_meriam(self) -> int:
+        return 120 + (self.level_meriam - 1) * 60
+
+    @property
+    def bisa_perbaiki(self) -> bool:
+        return (
+            self.fase == FASE_GILIRAN_PEMAIN
+            and self.ketahanan_benteng < config.KETAHANAN_BENTENG_MAKS
+            and self.uang >= BIAYA_PERBAIKI_BENTENG
+        )
+
+    @property
+    def bisa_upgrade(self) -> bool:
+        return (
+            self.fase == FASE_GILIRAN_PEMAIN
+            and self.level_meriam < LEVEL_MERIAM_MAKS
+            and self.uang >= self.biaya_upgrade_meriam
+        )
 
     @property
     def kecepatan_maju_realtime(self) -> float:
-        """Laju kapal mendekati pantai secara real-time (m/s) pada mode Tanpa Batas."""
-        if not self.mode_endless:
-            return 0.0
-        # Semakin tinggi gelombang semakin cepat, seperti pola akselerasi Chrome Dino
-        return min(6.2, 1.9 + (self.gelombang - 1) * 0.42)
+        """Laju tetap-dinamis kapal mendekati pantai dari kanan ke kiri (m/s)."""
+        return min(7.5, 3.2 + (self.gelombang - 1) * 0.52)
 
     @property
-    def langkah_maju_giliran(self) -> float:
-        if not self.mode_endless:
-            return config.LANGKAH_MAJU_KAPAL_M
-        return min(26.0, 14.0 + (self.gelombang - 1) * 1.6)
+    def interval_spawn_endless(self) -> float:
+        """Jeda keluarnya kapal satu per satu dari tepi kanan (makin rapat di gelombang tinggi)."""
+        return max(2.6, 5.8 - (self.gelombang - 1) * 0.40)
+
+    @property
+    def maks_kapal_di_layar(self) -> int:
+        return min(5, 3 + (self.gelombang - 1) // 2)
 
     @property
     def faktor_laju(self) -> float:
-        if not self.mode_endless:
-            return 1.0
-        return round(self.kecepatan_maju_realtime / 1.9, 2)
-
-    @property
-    def sisa_giliran_angin(self) -> int:
-        """Jumlah giliran tersisa sebelum profil angin berganti."""
-        return config.GILIRAN_GANTI_ANGIN - ((self.giliran - 1) % config.GILIRAN_GANTI_ANGIN)
+        return round(self.kecepatan_maju_realtime / 3.2, 2)
 
     @property
     def kapal_hidup(self) -> list[Kapal]:
@@ -188,7 +268,34 @@ class GameState:
         self.skor += poin
         if self.skor > self.rekor_tertinggi:
             self.rekor_tertinggi = self.skor
-            _simpan_rekor(self.rekor_tertinggi)
+            self.pecah_rekor_sesi = True
+            self.data_skor = perbarui_rekor_langsung(self.rekor_tertinggi)
+            self.rekor_waktu = self.data_skor.rekor_waktu
+
+    def _catat_riwayat_sesi(self) -> None:
+        """Simpan skor sesi aktif ke riwayat berbasis tanggal & jam (maks 1x per sesi)."""
+        if self._skor_sesi_tercatat or self.skor <= 0:
+            return
+        self._skor_sesi_tercatat = True
+        akurasi = int(round((self.kena_pemain / self.tembakan_pemain) * 100.0)) if self.tembakan_pemain > 0 else 0
+        data, entri = catat_sesi_skor(
+            skor=self.skor,
+            gelombang=self.gelombang,
+            kapal_tenggelam=self.kapal_tenggelam_total,
+            akurasi_pct=akurasi,
+        )
+        self.data_skor = data
+        self.rekor_tertinggi = data.rekor
+        self.rekor_waktu = data.rekor_waktu
+        if entri.rekor_baru:
+            self.pecah_rekor_sesi = True
+
+    def reset_riwayat_skor(self) -> None:
+        """Hapus seluruh riwayat skor & reset rekor tertinggi."""
+        self.data_skor = hapus_riwayat_skor()
+        self.rekor_tertinggi = 0
+        self.rekor_waktu = ""
+        self.pecah_rekor_sesi = False
 
     def _tambah_efek(
         self,
@@ -207,48 +314,108 @@ class GameState:
         self.efek_antrean.clear()
         return hasil
 
-    def _buat_armada_endless(self, nomor_gelombang: int) -> list[Kapal]:
-        """Bangkitkan armada Normandy dengan tingkat kesulitan yang terus meningkat tanpa batas."""
-        rng = random.Random(self.seed_awal * 97 + nomor_gelombang * 31)
-        jumlah = min(5, 2 + (nomor_gelombang + 1) // 2)  # Wave 1: 3 kapal, Wave 3: 4 kapal, Wave 5+: 5 kapal
-        # Jarak awal menyebar dari 165 m hingga 265 m agar kapal langsung menantang
-        rentang_awal = max(148.0, 178.0 - nomor_gelombang * 3.0)
-        jarak_antar = max(24.0, (268.0 - rentang_awal) / max(1, jumlah - 1))
+    def _pilih_jenis_kapal(self, id_baru: int, rng: random.Random) -> int:
+        """Pilih kelas kapal perang Normandy dengan variasi alami & eskalasi gelombang."""
+        # Pembukaan gelombang 1 memperkenalkan variasi armada sejak awal
+        if id_baru == 1:
+            return 2  # Perusak (DD) cepat membuka serangan
+        if id_baru == 2:
+            return 3  # Penjelajah Berat (CA)
+        if id_baru == 3:
+            return 4  # Battleship Normandy (BB) sebagai puncak gelombang 1
 
-        armada: list[Kapal] = []
-        for idx in range(1, jumlah + 1):
-            # Makin tinggi gelombang, proporsi Destroyer agresif (J2, alpha=0.03) meningkat
-            peluang_j2 = min(0.75, 0.25 + (nomor_gelombang - 1) * 0.12)
-            jenis = 2 if (idx > 1 and rng.random() < peluang_j2) else 1
-            alpha = ALPHA_KAPAL_1 if jenis == 1 else ALPHA_KAPAL_2
-            # HP meningkat bertahap agar tembakan pertama tidak langsung menyapu gelombang
-            hp_dasar = 75 if jenis == 1 else 85
-            bonus_hp = ((nomor_gelombang - 1) // 2) * 20
-            hp = hp_dasar + bonus_hp
+        if self.gelombang <= 1:
+            bobot = [(1, 0.28), (2, 0.34), (3, 0.24), (4, 0.14)]
+        elif self.gelombang == 2:
+            bobot = [(1, 0.20), (2, 0.30), (3, 0.28), (4, 0.22)]
+        else:
+            bobot_bb = min(0.36, 0.24 + (self.gelombang - 3) * 0.04)
+            sisa = 1.0 - bobot_bb
+            bobot = [
+                (1, sisa * 0.18),
+                (2, sisa * 0.38),
+                (3, sisa * 0.44),
+                (4, bobot_bb),
+            ]
 
-            x_awal = min(272.0, rentang_awal + (idx - 1) * jarak_antar + rng.uniform(-5.0, 5.0))
-            sudut_deg = rng.uniform(10.0, 15.0)
-            armada.append(
-                Kapal(
-                    id_kapal=idx,
-                    jenis=jenis,
-                    x=x_awal,
-                    sudut_rad=math.radians(sudut_deg),
-                    alpha=alpha,
-                    hp=hp,
-                    hp_maks=hp,
-                    v0=config.V0_KAPAL,
-                    riwayat_sudut_deg=[sudut_deg],
-                    x_visual=min(288.0, x_awal + 18.0),  # Berlayar masuk dari cakrawala
-                )
-            )
-        return armada
+        # Hindari 2 kelas identik berturut-turut bila memungkinkan agar armada selalu beragam
+        kandidat = [(j, w) for j, w in bobot if j != self._jenis_terakhir]
+        if not kandidat:
+            kandidat = bobot
+        total_w = sum(w for _, w in kandidat)
+        r = rng.random() * total_w
+        akum = 0.0
+        for jenis, w in kandidat:
+            akum += w
+            if r <= akum:
+                return jenis
+        return kandidat[-1][0]
 
-    def mulai_level(self, indeks_level: int) -> None:
-        self.level_indeks = indeks_level
-        self.gelombang = indeks_level + 1
-        self.giliran = 1
-        self.poin_aksi = config.POIN_AKSI_MAKS
+    def _spawn_satu_kapal(
+        self,
+        x_awal: float = config.X_SPAWN_KAPAL_M,
+        jenis_paksa: int | None = None,
+    ) -> Kapal:
+        """Keluarkan tepat SATU kapal perang Normandy dari tepi kanan layar menuju pantai."""
+        id_baru = self._id_kapal_berikut
+        self._id_kapal_berikut += 1
+        rng = random.Random(self.seed_awal * 131 + id_baru * 47 + self.gelombang * 19)
+
+        jenis = jenis_paksa if jenis_paksa in SPESIFIKASI_KAPAL else self._pilih_jenis_kapal(id_baru, rng)
+        self._jenis_terakhir = jenis
+        spek = SPESIFIKASI_KAPAL[jenis]
+
+        bonus_hp = ((self.gelombang - 1) // 2) * (15 if jenis <= 2 else 25)
+        hp = spek.hp_dasar + bonus_hp
+
+        interval = max(3.6, spek.interval_tembak - (self.gelombang - 1) * 0.28 + rng.uniform(-0.3, 0.4))
+        cd_awal = max(2.4, interval * 0.55)
+        sudut_deg = rng.uniform(10.0, 14.5)
+
+        kapal = Kapal(
+            id_kapal=id_baru,
+            jenis=jenis,
+            x=x_awal,
+            sudut_rad=math.radians(sudut_deg),
+            alpha=spek.alpha_gd,
+            hp=hp,
+            hp_maks=hp,
+            v0=spek.v0,
+            kode_kelas=spek.kode,
+            nama_kelas=spek.nama,
+            faktor_kecepatan=spek.faktor_kecepatan,
+            damage_langsung=spek.damage_langsung,
+            damage_dekat=spek.damage_dekat,
+            jumlah_salvo=spek.jumlah_salvo,
+            radius_kena=spek.radius_kena,
+            hadiah_dana=spek.hadiah_dana,
+            hadiah_skor=spek.hadiah_skor,
+            riwayat_sudut_deg=[sudut_deg],
+            cooldown_tembak=cd_awal,
+            interval_tembak=interval,
+            belum_muncul=True,
+        )
+        # Jaga list kapal tetap ringkas agar tidak menumpuk kapal yang sudah tenggelam
+        if len(self.kapal_list) > 8:
+            self.kapal_list = [k for k in self.kapal_list if k.hidup]
+        self.kapal_list.append(kapal)
+        return kapal
+
+    def _naikkan_gelombang_endless(self) -> None:
+        """Naikkan gelombang & tempo secara dinamis tanpa menjeda arus kapal."""
+        self.gelombang += 1
+        self._tambah_skor(300 + self.gelombang * 80)
+        hadiah_dana = 100 + self.gelombang * 15
+        self.uang += hadiah_dana
+        self.banner_gelombang = f"GELOMBANG {self.gelombang} - LAJU {self.faktor_laju:.1f}x"
+        self.waktu_banner = 2.4
+        self._tambah_efek("menang", x=150.0, y=28.0, label=f"Gelombang {self.gelombang}! +${hadiah_dana}")
+        self.log.tambah(
+            f"Gelombang {self.gelombang} aktif (laju {self.faktor_laju:.1f}x, +${hadiah_dana})."
+        )
+
+    def mulai_gelombang_baru(self) -> None:
+        self.gelombang = 1
         self.ketahanan_benteng = config.KETAHANAN_BENTENG_MAKS
         self.indeks_pos_meriam = 0
         self.indeks_sampel_mc = 0
@@ -256,9 +423,8 @@ class GameState:
         self.indeks_fase_angin = 0
         self.data_angin_lama = False
         self.alasan_kalah = ""
-        self.animasi_peluru = None
+        self.peluru_aktif = []
         self.animasi_suar = None
-        self.antrean_kapal = []
         self.jejak_terakhir = []
         self.x_jatuh_terakhir = None
         self.titik_ledak = None
@@ -266,93 +432,44 @@ class GameState:
         self.tembakan_pemain = 0
         self.kena_pemain = 0
         self.suar_diluncurkan = 0
-        if indeks_level == 0:
-            self.skor = 0
-            self.kapal_tenggelam_total = 0
+        self.cooldown_meriam = [0.0, 0.0]
+        self.cooldown_suar = 0.0
+        self.waktu_ganti_angin = INTERVAL_GANTI_ANGIN_ENDLESS
+        self.waktu_spawn_kapal = self.interval_spawn_endless
+        self._id_kapal_berikut = 1
+        self._jenis_terakhir = 0
+        self._kapal_gelombang_ini = 0
+        self.skor = 0
+        self.pecah_rekor_sesi = False
+        self._skor_sesi_tercatat = False
+        self.kapal_tenggelam_total = 0
+        self.uang = 60
+        self.level_meriam = 1
         self.efek_antrean.clear()
 
-        self.angin_asli = buat_profil_angin_game(0, self.gelombang)
+        self.angin_asli = buat_profil_angin_game(0, 1)
         self.data_angin_suar = {y: self.angin_asli(y) for y in KETINGGIAN_AWAL}
 
-        if self.mode_endless:
-            self.kapal_list = self._buat_armada_endless(self.gelombang)
-            self.banner_gelombang = f"GELOMBANG {self.gelombang} - ARMADA MENDEKAT"
-            self.waktu_banner = 2.4
-        else:
-            _, daftar_kapal = config.DAFTAR_LEVEL[indeks_level]
-            self.kapal_list = []
-            for idx, (jenis, x_awal, sudut_deg) in enumerate(daftar_kapal, start=1):
-                alpha = ALPHA_KAPAL_1 if jenis == 1 else ALPHA_KAPAL_2
-                hp = config.HP_KAPAL_1 if jenis == 1 else config.HP_KAPAL_2
-                self.kapal_list.append(
-                    Kapal(
-                        id_kapal=idx,
-                        jenis=jenis,
-                        x=x_awal,
-                        sudut_rad=math.radians(sudut_deg),
-                        alpha=alpha,
-                        hp=hp,
-                        hp_maks=hp,
-                        v0=config.V0_KAPAL,
-                        riwayat_sudut_deg=[sudut_deg],
-                    )
-                )
-            self.banner_gelombang = ""
-            self.waktu_banner = 0.0
+        # Mulai dengan tepat SATU kapal dari tepi kanan (keluar satu per satu, bukan sekaligus 3)
+        self.kapal_list = []
+        self._spawn_satu_kapal(x_awal=config.X_SPAWN_KAPAL_M)
+        self.banner_gelombang = "GELOMBANG 1 - KAPAL PERTAMA MASUK"
+        self.waktu_banner = 2.2
+        self.log.tambah("Kapal masuk satu per satu dari kanan. Ganti P1/P2 saat isi ulang.")
 
         self.fase = FASE_GILIRAN_PEMAIN
         self._invalidate_cache()
-        self.log.tambah(f"{self.nama_level} dimulai. Data angin awal: 0, 80, 160 m.")
-
-    def _mulai_gelombang_berikut_endless(self) -> None:
-        """Transisi langsung ke gelombang berikutnya tanpa henti (gaya Chrome Dino)."""
-        self._tambah_skor(400 + self.gelombang * 100)
-        self.gelombang += 1
-        self.poin_aksi = config.POIN_AKSI_MAKS
-        self.indeks_sampel_mc = 0
-        self.indeks_target_kapal = 0
-        self.antrean_kapal = []
-        self.animasi_peluru = None
-        # Perbaikan benteng kecil sebagai hadiah bertahan melewati gelombang
-        perbaikan = min(15, config.KETAHANAN_BENTENG_MAKS - self.ketahanan_benteng)
-        self.ketahanan_benteng += perbaikan
-
-        # Angin ikut berubah setiap gelombang baru agar pemain terus memanfaatkan suar Lagrange
-        self.indeks_fase_angin += 1
-        self.angin_asli = buat_profil_angin_game(self.indeks_fase_angin, self.gelombang)
-        self.data_angin_lama = True
-
-        self.kapal_list = self._buat_armada_endless(self.gelombang)
-        self.fase = FASE_GILIRAN_PEMAIN
-        self.banner_gelombang = f"GELOMBANG {self.gelombang} - LAJU {self.faktor_laju:.1f}x"
-        self.waktu_banner = 2.8
-        self._invalidate_cache()
-        self._tambah_efek("menang", x=150.0, y=28.0, label=f"Gelombang {self.gelombang}!")
-        ket_repair = f" Benteng +{perbaikan}." if perbaikan > 0 else ""
-        self.log.tambah(
-            f"Gelombang {self.gelombang} tiba ({len(self.kapal_list)} kapal, laju {self.faktor_laju:.1f}x).{ket_repair}"
-        )
-
-    def atur_mode(self, mode_endless: bool) -> None:
-        self.mode_endless = mode_endless
-        self.ulang_game()
-
-    def ulang_level(self) -> None:
-        if self.mode_endless:
-            self.ulang_game()
-        else:
-            self.mulai_level(self.level_indeks)
 
     def ulang_game(self) -> None:
+        # Catat skor sesi berjalan jika pemain mengulang di tengah pertempuran
+        if self.skor > 0 and not self._skor_sesi_tercatat:
+            self._catat_riwayat_sesi()
         self.seed_counter = self.seed_awal
-        self.mulai_level(0)
-
-    def lanjut_level_berikut(self) -> None:
-        if self.fase == FASE_MENANG_LEVEL and self.level_indeks + 1 < len(config.DAFTAR_LEVEL):
-            self.mulai_level(self.level_indeks + 1)
+        self.mulai_gelombang_baru()
 
     def _invalidate_cache(self) -> None:
         self._cache_kunci_prediksi = None
+        self._cache_kunci_mc = None
 
     def set_sudut(self, sudut_deg: float) -> None:
         baru = max(config.SUDUT_MIN_DEG, min(config.SUDUT_MAKS_DEG, sudut_deg))
@@ -379,6 +496,7 @@ class GameState:
         hidup = self.kapal_hidup
         if hidup:
             self.indeks_target_kapal = (self.indeks_target_kapal + 1) % len(hidup)
+            self._cache_kunci_mc = None
 
     def pilih_target_id(self, id_kapal: int) -> bool:
         hidup = self.kapal_hidup
@@ -386,6 +504,7 @@ class GameState:
             if k.id_kapal == id_kapal:
                 if self.indeks_target_kapal != idx:
                     self.indeks_target_kapal = idx
+                    self._cache_kunci_mc = None
                 return True
         return False
 
@@ -429,87 +548,88 @@ class GameState:
         lintasan, x_pred, _, _ = self.ambil_info_prediksi()
         return (lintasan, x_pred)
 
-    def _kunci_dasar_mc(self) -> tuple:
-        """Kunci simulasi MC; posisi target tidak ikut karena hanya memengaruhi klasifikasi kena."""
-        return (
-            self.x_meriam,
-            round(self.sudut_deg, 3),
-            round(self.v0, 3),
-            self.jumlah_sampel_mc,
-            self._ambil_seed_mc(),
-            tuple(sorted(self.data_angin_suar.items())),
-        )
-
-    def _proses_mc(self) -> None:
-        kunci = self._kunci_dasar_mc()
-        if self._mc_future is not None:
-            if not self._mc_future.done():
-                return
-            future = self._mc_future
-            kunci_future = self._mc_kunci_future
-            self._mc_future = None
-            self._mc_kunci_future = None
-            try:
-                hasil = future.result()
-            except Exception:
-                hasil = None
-            if hasil is not None and kunci_future == kunci:
-                self._mc_dasar = hasil
-                self._mc_kunci_dasar = kunci_future
-                return
-        if self._mc_dasar is not None and self._mc_kunci_dasar == kunci:
-            return
-        # Tunda simulasi sampai sudut/kecepatan berhenti berubah agar drag tidak memicu hitung tiap frame.
-        if self._mc_dasar is not None and self._mc_stabil_dt < 0.08:
-            return
-        if self._mc_eksekutor is None:
-            self._mc_eksekutor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mc-meriam")
-        self._mc_kunci_future = kunci
-        self._mc_future = self._mc_eksekutor.submit(
-            simulasi_monte_carlo,
-            self.v0,
-            math.radians(self.sudut_deg),
-            0.0,
-            self.fungsi_angin_prediksi,
-            n_sampel=self.jumlah_sampel_mc,
-            seed=self._ambil_seed_mc(),
-            sigma_w=config.SIGMA_ANGIN,
-            sigma_v=config.SIGMA_V0,
-            h=config.H_SIMULASI_MC,
-            radius_kena=config.RADIUS_KENA_KAPAL,
-            x_awal=self.x_meriam,
+    @staticmethod
+    def _evaluasi_ulang_target(
+        hasil: HasilMonteCarlo,
+        pusat_kapal: float,
+        radius_kena: float = config.RADIUS_KENA_KAPAL,
+    ) -> HasilMonteCarlo:
+        n_sampel = hasil.n_sampel
+        n_kena = sum(1 for xj in hasil.titik_jatuh if abs(xj - pusat_kapal) <= radius_kena)
+        p_hat = n_kena / n_sampel
+        se = math.sqrt(p_hat * (1.0 - p_hat) / n_sampel)
+        return HasilMonteCarlo(
+            peluang=p_hat,
+            se=se,
+            n_kena=n_kena,
+            n_sampel=n_sampel,
+            titik_jatuh=hasil.titik_jatuh,
+            seed=hasil.seed,
         )
 
     def ambil_monte_carlo(self) -> HasilMonteCarlo | None:
         target = self.target_aktif
         if target is None:
             return None
-        self._proses_mc()
-        dasar = self._mc_dasar
-        if dasar is None:
+
+        # Kunci simulasi hanya bergantung pada parameter balistik & angin; posisi target dievaluasi ulang O(N).
+        kunci_sim = (
+            self.x_meriam,
+            round(self.sudut_deg, 3),
+            round(self.v0, 3),
+            self.jumlah_sampel_mc,
+            tuple(sorted(self.data_angin_suar.items())),
+            self._ambil_seed_mc(),
+        )
+
+        # Ambil hasil background thread bila sudah selesai
+        if self._mc_future is not None and self._mc_future.done():
+            try:
+                self._cache_mc = self._mc_future.result()
+                self._cache_kunci_mc = self._mc_kunci_diproses
+            except Exception:
+                pass
+            self._mc_future = None
+
+        # Hanya kirim 1 tugas saat worker idle agar antrean tidak menumpuk & membekukan histogram saat drag
+        if self._mc_future is None and kunci_sim != self._cache_kunci_mc:
+            if self._mc_eksekutor is None:
+                self._mc_eksekutor = ThreadPoolExecutor(max_workers=1)
+            fungsi_angin = self.fungsi_angin_prediksi
+            v0 = self.v0
+            theta_rad = math.radians(self.sudut_deg)
+            x_awal = self.x_meriam
+            n_sampel = self.jumlah_sampel_mc
+            seed = self._ambil_seed_mc()
+            pusat = target.x
+
+            self._mc_kunci_diproses = kunci_sim
+            self._mc_future = self._mc_eksekutor.submit(
+                simulasi_monte_carlo,
+                v0=v0,
+                theta_rad=theta_rad,
+                pusat_kapal=pusat,
+                fungsi_angin=fungsi_angin,
+                n_sampel=n_sampel,
+                seed=seed,
+                sigma_w=config.SIGMA_ANGIN,
+                sigma_v=config.SIGMA_V0,
+                h=config.H_SIMULASI_MC,
+                radius_kena=config.RADIUS_KENA_KAPAL,
+                x_awal=x_awal,
+            )
+
+        if self._cache_mc is None:
             return None
-        # Titik jatuh hanya bergantung pada tembakan/angin; posisi target cukup untuk menghitung kena.
-        n_kena = sum(
-            1
-            for x_jatuh in dasar.titik_jatuh
-            if abs(x_jatuh - target.x) <= config.RADIUS_KENA_KAPAL
-        )
-        n_sampel = dasar.n_sampel
-        p_hat = n_kena / n_sampel
-        return HasilMonteCarlo(
-            peluang=p_hat,
-            se=math.sqrt(p_hat * (1.0 - p_hat) / n_sampel),
-            n_kena=n_kena,
-            n_sampel=n_sampel,
-            titik_jatuh=dasar.titik_jatuh,
-            seed=dasar.seed,
-        )
+        return self._evaluasi_ulang_target(self._cache_mc, target.x, target.radius_kena)
 
     def tembak_pemain(self) -> bool:
-        if self.fase != FASE_GILIRAN_PEMAIN or self.poin_aksi < config.BIAYA_TEMBAK:
+        if self.fase != FASE_GILIRAN_PEMAIN:
             return False
+        if self.cooldown_meriam[self.indeks_pos_meriam] > 0.0:
+            return False
+        self.cooldown_meriam[self.indeks_pos_meriam] = self.cooldown_maks_meriam
 
-        self.poin_aksi -= config.BIAYA_TEMBAK
         self.tembakan_pemain += 1
         # Peluru sungguhan memakai angin_asli, bukan angin_prediksi dari suar.
         hasil = simulasi_lintasan(
@@ -521,12 +641,12 @@ class GameState:
             x_awal=self.x_meriam,
             simpan_lintasan=True,
         )
-        self.animasi_peluru = PeluruAnimasi(
+        peluru = PeluruAnimasi(
             pemilik="pemain",
             lintasan=hasil.lintasan,
             x_jatuh=hasil.x_jatuh,
             t_jatuh=hasil.t_jatuh,
-            kecepatan_putar=2.2 if self.mode_endless else 1.8,
+            kecepatan_putar=2.2,
         )
         self._tambah_efek(
             "tembak_pemain",
@@ -534,11 +654,14 @@ class GameState:
             y=4.0,
             sudut_deg=self.sudut_deg,
         )
-        self.fase = FASE_ANIMASI_PEMAIN
+        # Peluru terbang bersamaan secara real-time tanpa mengunci kendali pemain.
+        self.peluru_aktif.append(peluru)
         return True
 
     def luncurkan_suar(self, ketinggian_m: float | None = None) -> bool:
-        if self.fase != FASE_GILIRAN_PEMAIN or self.poin_aksi < config.BIAYA_SUAR:
+        if self.fase != FASE_GILIRAN_PEMAIN:
+            return False
+        if self.cooldown_suar > 0.0:
             return False
 
         if ketinggian_m is None:
@@ -546,7 +669,7 @@ class GameState:
         if ketinggian_m not in KETINGGIAN_SUAR:
             raise ValueError(f"Ketinggian suar tidak valid: {ketinggian_m}")
 
-        self.poin_aksi -= config.BIAYA_SUAR
+        self.cooldown_suar = COOLDOWN_SUAR_ENDLESS
         self.suar_diluncurkan += 1
         nilai_baru = self.angin_asli(ketinggian_m)
         self.data_angin_suar[float(ketinggian_m)] = nilai_baru
@@ -569,127 +692,150 @@ class GameState:
         return True
 
     def tambah_sampel_mc(self) -> bool:
-        if self.fase != FASE_GILIRAN_PEMAIN or self.poin_aksi < config.BIAYA_TAMBAH_SAMPEL:
+        if self.fase != FASE_GILIRAN_PEMAIN:
             return False
         if self.indeks_sampel_mc >= len(config.TINGKAT_SAMPEL_MC) - 1:
             return False
+        if self.uang < BIAYA_SAMPEL_MC_ENDLESS:
+            return False
 
-        self.poin_aksi -= config.BIAYA_TAMBAH_SAMPEL
+        self.uang -= BIAYA_SAMPEL_MC_ENDLESS
         self.indeks_sampel_mc += 1
+        self._cache_kunci_mc = None
         self.log.tambah(f"Sampel Monte Carlo naik ke N={self.jumlah_sampel_mc}.")
         return True
 
     def pindah_meriam(self) -> bool:
-        if self.fase != FASE_GILIRAN_PEMAIN or self.poin_aksi < config.BIAYA_PINDAH_MERIAM:
+        if self.fase != FASE_GILIRAN_PEMAIN:
             return False
 
-        self.poin_aksi -= config.BIAYA_PINDAH_MERIAM
         self.indeks_pos_meriam = 1 - self.indeks_pos_meriam
         self._invalidate_cache()
         self._tambah_efek(
             "pindah",
             x=self.x_meriam,
             y=5.0,
-            label=f"Pindah ke Pos {self.indeks_pos_meriam + 1}",
+            label=f"Aktif: Pos P{self.indeks_pos_meriam + 1}",
         )
         self.log.tambah(
-            f"Meriam pindah ke Pos {self.indeks_pos_meriam + 1} (x={self.x_meriam:.0f} m)."
+            f"Kendali pindah ke Meriam P{self.indeks_pos_meriam + 1} (x={self.x_meriam:.0f} m)."
         )
         return True
 
-    def akhiri_giliran_pemain(self) -> bool:
-        if self.fase != FASE_GILIRAN_PEMAIN:
+    def perbaiki_benteng(self) -> bool:
+        """Gunakan dana perang ($) untuk memperbaiki kerusakan benteng pantai."""
+        if not self.bisa_perbaiki:
             return False
-        self.antrean_kapal = [k.id_kapal for k in self.kapal_hidup]
-        if not self.antrean_kapal:
-            self._selesaikan_level()
-            return True
-        self._mulai_tembakan_kapal_berikut()
+        self.uang -= BIAYA_PERBAIKI_BENTENG
+        tambahan = min(JUMLAH_PERBAIKI_BENTENG, config.KETAHANAN_BENTENG_MAKS - self.ketahanan_benteng)
+        self.ketahanan_benteng += tambahan
+        self._tambah_efek(
+            "pindah",
+            x=14.0,
+            y=10.0,
+            label=f"Perbaikan +{tambahan} Benteng",
+        )
+        self.log.tambah(f"Benteng diperbaiki +{tambahan} (biaya ${BIAYA_PERBAIKI_BENTENG}).")
         return True
 
-    def _selesaikan_level(self) -> None:
-        if self.mode_endless:
-            self._mulai_gelombang_berikut_endless()
-            return
+    def upgrade_meriam(self) -> bool:
+        """Gunakan dana perang ($) untuk menaikkan damage & mempercepat isi ulang kedua meriam."""
+        if not self.bisa_upgrade:
+            return False
+        biaya = self.biaya_upgrade_meriam
+        self.uang -= biaya
+        self.level_meriam += 1
+        self._tambah_efek(
+            "pindah",
+            x=self.x_meriam,
+            y=14.0,
+            label=f"Meriam Lv.{self.level_meriam}!",
+        )
+        self.log.tambah(
+            f"Meriam naik ke Lv.{self.level_meriam}: damage {self.damage_pemain_aktif}, isi ulang {self.cooldown_maks_meriam:.1f}s."
+        )
+        return True
 
-        if self.level_indeks + 1 >= len(config.DAFTAR_LEVEL):
-            self.fase = FASE_MENANG_GAME
-            self._tambah_efek("menang", label="Semua level selesai")
-            self.log.tambah("Semua level selesai. Benteng aman.")
-        else:
-            self.fase = FASE_MENANG_LEVEL
-            self._tambah_efek("menang", label=f"{self.nama_level} selesai")
-            self.log.tambah(f"{self.nama_level} selesai. Lanjut ke level berikut.")
+    def aksi_perbaiki_atau_upgrade(self) -> bool:
+        if self.ketahanan_benteng < config.KETAHANAN_BENTENG_MAKS:
+            return self.perbaiki_benteng()
+        return self.upgrade_meriam()
 
-    def _cari_kapal(self, id_kapal: int) -> Kapal | None:
-        for k in self.kapal_list:
-            if k.id_kapal == id_kapal:
-                return k
-        return None
+    def _tembak_kapal_dengan_gd(self, kapal: Kapal) -> list[PeluruAnimasi]:
+        """Jalankan 1 langkah Gradient Descent (Modul 10) lalu bangkitkan salvo peluru RK4 kapal."""
+        jarak_d = abs(kapal.x - self.x_meriam)
+        hasil_gd = perbarui_sudut_kapal(
+            theta_rad=kapal.sudut_rad,
+            jarak_target=jarak_d,
+            v0=kapal.v0,
+            fungsi_angin=self.angin_asli,
+            alpha=kapal.alpha,
+            h=config.H_SIMULASI_UTAMA,
+            balik_angin=True,
+        )
+        kapal.sudut_rad = hasil_gd.theta_baru
+        kapal.gradien_terakhir = hasil_gd.gradien
+        kapal.meleset_terakhir = hasil_gd.jarak_meleset
+        kapal.riwayat_sudut_deg.append(math.degrees(hasil_gd.theta_baru))
+        kapal.riwayat_meleset.append(hasil_gd.jarak_meleset)
 
-    def _mulai_tembakan_kapal_berikut(self) -> None:
-        while self.antrean_kapal:
-            id_kapal = self.antrean_kapal.pop(0)
-            kapal = self._cari_kapal(id_kapal)
-            if kapal is None or not kapal.hidup:
-                continue
+        angin_kapal = lambda y: -self.angin_asli(y)
+        salvo_peluru: list[PeluruAnimasi] = []
+        n_salvo = max(1, kapal.jumlah_salvo)
 
-            jarak_d = abs(kapal.x - self.x_meriam)
-            hasil_gd = perbarui_sudut_kapal(
-                theta_rad=kapal.sudut_rad,
-                jarak_target=jarak_d,
-                v0=kapal.v0,
-                fungsi_angin=self.angin_asli,
-                alpha=kapal.alpha,
-                h=config.H_SIMULASI_UTAMA,
-                balik_angin=True,
-            )
-            kapal.sudut_rad = hasil_gd.theta_baru
-            kapal.gradien_terakhir = hasil_gd.gradien
-            kapal.meleset_terakhir = hasil_gd.jarak_meleset
-            kapal.riwayat_sudut_deg.append(math.degrees(hasil_gd.theta_baru))
-            kapal.riwayat_meleset.append(hasil_gd.jarak_meleset)
-
-            angin_kapal = lambda y: -self.angin_asli(y)
+        for idx_s in range(n_salvo):
+            # Battleship (salvo ganda): turet A presisi GD, turet B sedikit tersebar agar salvo realistis
+            offset_theta = 0.0 if idx_s == 0 else 0.018
+            offset_v0 = 0.0 if idx_s == 0 else -1.1
+            offset_x = 0.0 if idx_s == 0 else 4.5
             hasil_tembak = simulasi_lintasan(
-                v0=kapal.v0,
-                theta_rad=kapal.sudut_rad,
+                v0=kapal.v0 + offset_v0,
+                theta_rad=kapal.sudut_rad + offset_theta,
                 fungsi_angin=angin_kapal,
                 h=config.H_SIMULASI_UTAMA,
                 metode="rk4",
                 x_awal=0.0,
                 simpan_lintasan=True,
             )
-            lintasan_dunia = [(kapal.x - lx, ly) for lx, ly in hasil_tembak.lintasan]
-            x_jatuh_dunia = kapal.x - hasil_tembak.x_jatuh
-            kapal.x_jatuh_terakhir = x_jatuh_dunia
+            asal_x = kapal.x + offset_x
+            lintasan_dunia = [(asal_x - lx, ly) for lx, ly in hasil_tembak.lintasan]
+            x_jatuh_dunia = asal_x - hasil_tembak.x_jatuh
+            if idx_s == 0:
+                kapal.x_jatuh_terakhir = x_jatuh_dunia
 
-            self.animasi_peluru = PeluruAnimasi(
-                pemilik="kapal",
-                lintasan=lintasan_dunia,
-                x_jatuh=x_jatuh_dunia,
-                t_jatuh=hasil_tembak.t_jatuh,
-                kecepatan_putar=2.2 if self.mode_endless else 1.9,
-                id_kapal=kapal.id_kapal,
+            salvo_peluru.append(
+                PeluruAnimasi(
+                    pemilik="kapal",
+                    lintasan=lintasan_dunia,
+                    x_jatuh=x_jatuh_dunia,
+                    t_jatuh=hasil_tembak.t_jatuh,
+                    kecepatan_putar=2.2 if idx_s == 0 else 2.04,
+                    id_kapal=kapal.id_kapal,
+                    damage_langsung=kapal.damage_langsung,
+                    damage_dekat=kapal.damage_dekat,
+                    nama_kapal=f"{kapal.kode_kelas} K{kapal.id_kapal}",
+                )
             )
-            self._tambah_efek(
-                "tembak_kapal",
-                x=kapal.x,
-                y=4.0,
-                sudut_deg=180.0 - math.degrees(kapal.sudut_rad),
-            )
-            self.fase = FASE_ANIMASI_KAPAL
-            return
 
-        self._majukan_kapal_dan_giliran_baru()
+        self._tambah_efek(
+            "tembak_kapal",
+            x=kapal.x - (3.5 if kapal.jenis >= 3 else 1.5),
+            y=6.5 if kapal.jenis == 4 else 4.5,
+            sudut_deg=180.0 - math.degrees(kapal.sudut_rad),
+            label="salvo" if n_salvo > 1 else "",
+        )
+        return salvo_peluru
 
-    def _selesaikan_tembakan_pemain(self, x_jatuh: float) -> None:
-        self.jejak_terakhir = list(self.animasi_peluru.lintasan) if self.animasi_peluru else []
+    def _selesaikan_tembakan_pemain(self, x_jatuh: float, lintasan: list[tuple[float, float]] | None = None) -> None:
+        if lintasan:
+            self.jejak_terakhir = list(lintasan)
         self.x_jatuh_terakhir = x_jatuh
+
+        dmg = self.damage_pemain_aktif
         kena_list = []
         for k in self.kapal_hidup:
-            if abs(x_jatuh - k.x) <= config.RADIUS_KENA_KAPAL:
-                k.hp = max(0, k.hp - config.DAMAGE_PEMAIN)
+            if abs(x_jatuh - k.x) <= k.radius_kena:
+                k.hp = max(0, k.hp - dmg)
                 kena_list.append(k)
 
         if kena_list:
@@ -697,17 +843,25 @@ class GameState:
             self.titik_ledak = (x_jatuh, 0.0, "kena")
             tenggelam_kapal = [k for k in kena_list if not k.hidup]
             poin_dapat = 100 * len(kena_list)
+            dana_dapat = 35 * len(kena_list)
             for kt in tenggelam_kapal:
                 self.kapal_tenggelam_total += 1
-                poin_dapat += 250 if kt.jenis == 1 else 350
+                self._kapal_gelombang_ini += 1
+                poin_dapat += kt.hadiah_skor
+                dana_dapat += kt.hadiah_dana
             self._tambah_skor(poin_dapat)
+            self.uang += dana_dapat
+            while self._kapal_gelombang_ini >= 3:
+                self._kapal_gelombang_ini -= 3
+                self._naikkan_gelombang_endless()
 
             if tenggelam_kapal:
-                self._tambah_efek("tenggelam", x=x_jatuh, y=2.0, label=f"TENGGELAM! +{poin_dapat}")
-                self.log.tambah(f"Kena di {x_jatuh:.1f} m. {len(tenggelam_kapal)} kapal tenggelam (+{poin_dapat}).")
+                nama_t = tenggelam_kapal[0].nama_kelas if len(tenggelam_kapal) == 1 else f"{len(tenggelam_kapal)} kapal"
+                self._tambah_efek("tenggelam", x=x_jatuh, y=2.0, label=f"{nama_t.upper()} TENGGELAM! +${dana_dapat}")
+                self.log.tambah(f"Kena di {x_jatuh:.1f} m. {nama_t} tenggelam (+${dana_dapat}).")
             else:
-                self._tambah_efek("kena_kapal", x=x_jatuh, y=2.0, label=f"-{config.DAMAGE_PEMAIN} HP (+{poin_dapat})")
-                self.log.tambah(f"Kena di {x_jatuh:.1f} m. Kapal rusak -{config.DAMAGE_PEMAIN} HP.")
+                self._tambah_efek("kena_kapal", x=x_jatuh, y=2.0, label=f"-{dmg} HP (+${dana_dapat})")
+                self.log.tambah(f"Kena di {x_jatuh:.1f} m. {kena_list[0].nama_kelas} K{kena_list[0].id_kapal} -{dmg} HP (+${dana_dapat}).")
         else:
             self.titik_ledak = (x_jatuh, 0.0, "laut")
             target = self.target_aktif
@@ -722,134 +876,145 @@ class GameState:
 
         self._invalidate_cache()
         if not self.kapal_hidup:
-            self._selesaikan_level()
-            return
+            # Laut sempat bersih: percepat kedatangan kapal tunggal berikutnya dari kanan
+            self.waktu_spawn_kapal = min(self.waktu_spawn_kapal, 0.5)
 
-        self.fase = FASE_GILIRAN_PEMAIN
-
-    def _selesaikan_tembakan_kapal(self, id_kapal: int | None, x_jatuh: float) -> None:
+    def _selesaikan_tembakan_kapal(
+        self,
+        id_kapal: int | None,
+        x_jatuh: float,
+        damage_langsung: int = config.DAMAGE_KAPAL_LANGSUNG,
+        damage_dekat: int = config.DAMAGE_KAPAL_DEKAT,
+        nama_kapal: str = "",
+    ) -> None:
         selisih = abs(x_jatuh - self.x_meriam)
+        label_k = nama_kapal or f"Kapal {id_kapal}"
         if selisih <= config.RADIUS_KENA_MERIAM_LANGSUNG:
-            self.ketahanan_benteng = max(0, self.ketahanan_benteng - config.DAMAGE_KAPAL_LANGSUNG)
+            self.ketahanan_benteng = max(0, self.ketahanan_benteng - damage_langsung)
             self.titik_ledak = (x_jatuh, 0.0, "kena")
             self._tambah_efek(
                 "kena_benteng",
                 x=x_jatuh,
                 y=3.0,
-                label=f"-{config.DAMAGE_KAPAL_LANGSUNG} Benteng",
+                label=f"-{damage_langsung} Benteng",
             )
             self.log.tambah(
-                f"Kapal {id_kapal} mengenai meriam (-{config.DAMAGE_KAPAL_LANGSUNG} benteng)."
+                f"{label_k} mengenai meriam (-{damage_langsung} benteng)."
             )
         elif selisih <= config.RADIUS_KENA_MERIAM_DEKAT:
-            self.ketahanan_benteng = max(0, self.ketahanan_benteng - config.DAMAGE_KAPAL_DEKAT)
+            self.ketahanan_benteng = max(0, self.ketahanan_benteng - damage_dekat)
             self.titik_ledak = (x_jatuh, 0.0, "kena")
             self._tambah_efek(
                 "kena_benteng",
                 x=x_jatuh,
                 y=3.0,
-                label=f"-{config.DAMAGE_KAPAL_DEKAT} Benteng",
+                label=f"-{damage_dekat} Benteng",
             )
             self.log.tambah(
-                f"Kapal {id_kapal} dekat meriam ({selisih:.1f} m, -{config.DAMAGE_KAPAL_DEKAT} benteng)."
+                f"{label_k} dekat meriam ({selisih:.1f} m, -{damage_dekat} benteng)."
             )
         else:
             self.titik_ledak = (x_jatuh, 0.0, "laut")
             self._tambah_efek("laut", x=x_jatuh, y=0.0, label="")
-            self.log.tambah(f"Tembakan kapal {id_kapal} jatuh di {x_jatuh:.1f} m.")
+            self.log.tambah(f"Tembakan {label_k} jatuh di {x_jatuh:.1f} m.")
         self.waktu_ledak = 0.8
 
         if self.ketahanan_benteng <= 0:
             self.fase = FASE_KALAH
+            self.peluru_aktif.clear()
             self.alasan_kalah = "Ketahanan benteng habis."
+            self._catat_riwayat_sesi()
             self._tambah_efek("kalah", label=self.alasan_kalah)
-            return
 
-        self._mulai_tembakan_kapal_berikut()
+    def _update_realtime_endless(self, dt: float) -> None:
+        """Loop real-time Tanpa Batas: cooldown 2 meriam, angin otomatis, kapal maju & menembak sendiri."""
+        for i in range(2):
+            if self.cooldown_meriam[i] > 0.0:
+                self.cooldown_meriam[i] = max(0.0, self.cooldown_meriam[i] - dt)
+        if self.cooldown_suar > 0.0:
+            self.cooldown_suar = max(0.0, self.cooldown_suar - dt)
 
-    def _majukan_kapal_dan_giliran_baru(self) -> None:
-        langkah = self.langkah_maju_giliran
+        # Pergantian angin otomatis secara berkala
+        self.waktu_ganti_angin -= dt
+        if self.waktu_ganti_angin <= 0.0:
+            self.waktu_ganti_angin = INTERVAL_GANTI_ANGIN_ENDLESS
+            self.indeks_fase_angin += 1
+            self.angin_asli = buat_profil_angin_game(self.indeks_fase_angin, self.gelombang)
+            self.data_angin_lama = True
+            self._invalidate_cache()
+            self.log.tambah("Angin pantai berubah! Luncurkan suar untuk perbarui Lagrange.")
+
+        # Aliran dinamis SATU PER SATU dari tepi kanan (gaya ritme Chrome Dino)
+        hidup_skrg = self.kapal_hidup
+        if len(hidup_skrg) < self.maks_kapal_di_layar:
+            self.waktu_spawn_kapal -= dt
+            if not hidup_skrg:
+                self.waktu_spawn_kapal = min(self.waktu_spawn_kapal, 0.5)
+            jarak_aman_kanan = all(k.x <= config.JARAK_AMAN_SPAWN_M for k in hidup_skrg)
+            if self.waktu_spawn_kapal <= 0.0 and jarak_aman_kanan:
+                self._spawn_satu_kapal(x_awal=config.X_SPAWN_KAPAL_M)
+                rng_iv = random.Random(self.seed_awal * 53 + self._id_kapal_berikut * 17)
+                self.waktu_spawn_kapal = max(2.2, self.interval_spawn_endless + rng_iv.uniform(-0.5, 0.5))
+
+        # Setiap kapal melaju mantap dari kanan ke pantai tanpa berhenti di tengah
+        v_maju = self.kecepatan_maju_realtime
         for k in self.kapal_hidup:
-            k.x_visual = k.x_tampil
-            k.x = max(config.BATAS_PANTAI_KALAH_M, k.x - langkah)
+            if k.belum_muncul and k.x <= config.X_SPAWN_KAPAL_M:
+                k.belum_muncul = False
+                self._tambah_efek(
+                    "kapal_muncul",
+                    x=min(k.x, config.X_SPAWN_KAPAL_M),
+                    y=5.0,
+                )
+
+            v_kapal = v_maju * k.faktor_kecepatan
+            k.x = max(config.BATAS_PANTAI_KALAH_M, k.x - v_kapal * dt)
+
             if k.x <= config.BATAS_PANTAI_KALAH_M:
                 self.fase = FASE_KALAH
-                self.alasan_kalah = f"Kapal {k.id_kapal} berhasil mendarat di pantai."
+                self.peluru_aktif.clear()
+                self.alasan_kalah = f"{k.nama_kelas} K{k.id_kapal} menembus rintangan pantai 40 m."
+                self._catat_riwayat_sesi()
                 self._tambah_efek("kalah", x=k.x, y=2.0, label=self.alasan_kalah)
                 self.log.tambah(self.alasan_kalah)
                 return
 
-        if self.kapal_hidup:
-            terdekat = min(self.kapal_hidup, key=lambda item: item.x)
-            self._tambah_efek(
-                "kapal_maju",
-                x=terdekat.x,
-                y=6.0,
-                label=f"Armada maju (-{langkah:.0f}m)",
-            )
+            # Kapal otomatis menembak saat berada dalam jarak tembak (x <= 265 m)
+            if k.x <= 265.0:
+                k.cooldown_tembak -= dt
+                if k.cooldown_tembak <= 0.0:
+                    k.cooldown_tembak = k.interval_tembak
+                    peluru_salvo = self._tembak_kapal_dengan_gd(k)
+                    self.peluru_aktif.extend(peluru_salvo)
 
-        self.giliran += 1
-        self.poin_aksi = config.POIN_AKSI_MAKS
-        self.indeks_sampel_mc = 0
+        # Perbarui semua peluru pemain & musuh yang sedang mengudara secara simultan
+        masih_terbang: list[PeluruAnimasi] = []
+        selesai_list: list[PeluruAnimasi] = []
+        for pel in self.peluru_aktif:
+            pel.waktu_berjalan += dt
+            if pel.waktu_berjalan * pel.kecepatan_putar >= pel.t_jatuh:
+                selesai_list.append(pel)
+            else:
+                masih_terbang.append(pel)
+        self.peluru_aktif = masih_terbang
 
-        if (self.giliran - 1) % config.GILIRAN_GANTI_ANGIN == 0:
-            self.indeks_fase_angin += 1
-            self.angin_asli = buat_profil_angin_game(self.indeks_fase_angin, self.gelombang)
-            self.data_angin_lama = True
-            self.log.tambah(f"Giliran {self.giliran}: angin berubah. Ukur ulang dengan suar.")
-        else:
-            self.log.tambah(f"Giliran {self.giliran} dimulai.")
-
-        self.fase = FASE_GILIRAN_PEMAIN
-        self._invalidate_cache()
+        for pel in selesai_list:
+            if self.fase != FASE_GILIRAN_PEMAIN:
+                break
+            if pel.pemilik == "pemain":
+                self._selesaikan_tembakan_pemain(pel.x_jatuh, lintasan=pel.lintasan)
+            else:
+                self._selesaikan_tembakan_kapal(
+                    pel.id_kapal,
+                    pel.x_jatuh,
+                    damage_langsung=pel.damage_langsung,
+                    damage_dekat=pel.damage_dekat,
+                    nama_kapal=pel.nama_kapal,
+                )
 
     def update(self, dt: float, jeda_realtime: bool = False) -> None:
-        kunci_mc = self._kunci_dasar_mc()
-        if kunci_mc == self._mc_kunci_terlihat:
-            self._mc_stabil_dt = min(1.0, self._mc_stabil_dt + dt)
-        else:
-            self._mc_kunci_terlihat = kunci_mc
-            self._mc_stabil_dt = 0.0
-        self._proses_mc()
-
         if self.waktu_banner > 0.0:
             self.waktu_banner = max(0.0, self.waktu_banner - dt)
-
-        # Pada mode Tanpa Batas, armada terus merapat ke pantai Normandy secara real-time!
-        if (
-            self.mode_endless
-            and not jeda_realtime
-            and self.fase in (FASE_GILIRAN_PEMAIN, FASE_ANIMASI_PEMAIN)
-        ):
-            v_maju = self.kecepatan_maju_realtime
-            for k in self.kapal_hidup:
-                # Kapal Jenis 2 (Korvet/Destroyer) sedikit lebih gesit daripada LST berat
-                v_kapal = v_maju * (1.15 if k.jenis == 2 else 0.95)
-                k.x = max(config.BATAS_PANTAI_KALAH_M, k.x - v_kapal * dt)
-                if k.x_visual is None:
-                    k.x_visual = k.x
-                elif k.x_visual > k.x:
-                    k.x_visual = max(k.x, k.x_visual - max(v_kapal * 1.8, (k.x_visual - k.x) * 3.0) * dt)
-                else:
-                    k.x_visual = k.x
-
-                if k.x <= config.BATAS_PANTAI_KALAH_M:
-                    self.fase = FASE_KALAH
-                    self.animasi_peluru = None
-                    self.alasan_kalah = f"Kapal K{k.id_kapal} menembus rintangan pantai 40 m."
-                    self._tambah_efek("kalah", x=k.x, y=2.0, label=self.alasan_kalah)
-                    self.log.tambah(self.alasan_kalah)
-                    return
-        else:
-            # Interpolasi posisi visual kapal saat jeda atau mode kampanye
-            for k in self.kapal_list:
-                if k.x_visual is None:
-                    k.x_visual = k.x
-                elif abs(k.x_visual - k.x) > 0.05:
-                    k.x_visual += (k.x - k.x_visual) * min(1.0, dt * 2.8)
-                else:
-                    k.x_visual = k.x
-
         if self.waktu_ledak > 0.0:
             self.waktu_ledak = max(0.0, self.waktu_ledak - dt)
         if self.animasi_suar is not None:
@@ -857,17 +1022,5 @@ class GameState:
             if self.animasi_suar.waktu_sisa <= 0.0:
                 self.animasi_suar = None
 
-        if self.animasi_peluru is None:
-            return
-
-        self.animasi_peluru.waktu_berjalan += dt
-        if (
-            self.animasi_peluru.waktu_berjalan * self.animasi_peluru.kecepatan_putar
-            >= self.animasi_peluru.t_jatuh
-        ):
-            peluru = self.animasi_peluru
-            self.animasi_peluru = None
-            if peluru.pemilik == "pemain":
-                self._selesaikan_tembakan_pemain(peluru.x_jatuh)
-            else:
-                self._selesaikan_tembakan_kapal(peluru.id_kapal, peluru.x_jatuh)
+        if not jeda_realtime and self.fase == FASE_GILIRAN_PEMAIN:
+            self._update_realtime_endless(dt)

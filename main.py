@@ -7,13 +7,51 @@ from game import config
 from game.audio import AudioManager
 from game.effects import EffectsSystem
 from game.renderer import Renderer
+from game.settings import (
+    DEFAULT_BINDINGS,
+    LABEL_AKSI,
+    muat_bindings,
+    nama_tombol,
+    salin_default_bindings,
+    simpan_bindings,
+    terapkan_binding,
+)
 from game.state import (
     FASE_GILIRAN_PEMAIN,
     FASE_KALAH,
-    FASE_MENANG_GAME,
-    FASE_MENANG_LEVEL,
     GameState,
 )
+
+
+def _simpan_pengaturan_kontrol(renderer: Renderer, pesan_sukses: str = "") -> None:
+    try:
+        simpan_bindings(renderer.bindings)
+    except OSError as exc:
+        print(f"Gagal menyimpan pengaturan kontrol: {exc}", file=sys.stderr)
+        renderer.pesan_pengaturan = (
+            "Gagal menyimpan ke disk. Perubahan hanya berlaku untuk sesi ini."
+        )
+    else:
+        renderer.pesan_pengaturan = (
+            f"{pesan_sukses} Disimpan." if pesan_sukses else "Pengaturan kontrol disimpan."
+        )
+
+
+def _tangani_key_pengaturan(key: int, renderer: Renderer) -> bool:
+    aksi = getattr(renderer, "aksi_menunggu_binding", None)
+    if aksi is None:
+        return False
+    if key == pygame.K_ESCAPE:
+        renderer.aksi_menunggu_binding = None
+        renderer.pesan_pengaturan = "Perubahan tombol dibatalkan."
+        return True
+    ok, _, pesan = terapkan_binding(renderer.bindings, aksi, key)
+    if not ok:
+        renderer.pesan_pengaturan = pesan
+    else:
+        renderer.aksi_menunggu_binding = None
+        _simpan_pengaturan_kontrol(renderer, pesan)
+    return True
 
 
 def tangani_aksi_tombol(
@@ -23,18 +61,68 @@ def tangani_aksi_tombol(
     effects: EffectsSystem | None = None,
     audio: AudioManager | None = None,
 ) -> None:
-    if nama in ("mulai_misi", "mulai_endless") and renderer is not None:
-        if not state.mode_endless:
-            state.atur_mode(True)
-        renderer.tampil_briefing = False
+    if nama == "pengaturan" and renderer is not None:
+        renderer.tampil_pengaturan = True
+        renderer.tampil_riwayat = False
+        renderer.tampil_inspector = False
+        renderer.aksi_menunggu_binding = None
         renderer.indeks_fokus = -1
-        if effects:
-            effects.reset()
         if audio:
             audio.mainkan("klik")
         return
-    if nama == "mulai_kampanye" and renderer is not None:
-        state.atur_mode(False)
+    if nama == "riwayat_skor" and renderer is not None:
+        renderer.tampil_riwayat = True
+        renderer.tampil_pengaturan = False
+        renderer.tampil_inspector = False
+        renderer.aksi_menunggu_binding = None
+        renderer.indeks_fokus = -1
+        if audio:
+            audio.mainkan("klik")
+        return
+    if nama == "tutup_riwayat" and renderer is not None:
+        renderer.tampil_riwayat = False
+        renderer.indeks_fokus = -1
+        if audio:
+            audio.mainkan("klik")
+        return
+    if nama == "hapus_riwayat" and renderer is not None:
+        if state is not None:
+            state.reset_riwayat_skor()
+        if audio:
+            audio.mainkan("klik")
+        return
+    if nama.startswith("ubah_bind_") and renderer is not None:
+        aksi_target = nama[len("ubah_bind_") :]
+        if aksi_target in DEFAULT_BINDINGS:
+            renderer.aksi_menunggu_binding = aksi_target
+            renderer.pesan_pengaturan = (
+                f"Tekan tombol baru untuk '{LABEL_AKSI[aksi_target]}' (Esc untuk batal)."
+            )
+            if audio:
+                audio.mainkan("klik")
+        return
+    if nama == "ubah_binding" and renderer is not None:
+        renderer.aksi_menunggu_binding = "ganti_meriam"
+        renderer.pesan_pengaturan = (
+            f"Tekan tombol baru untuk '{LABEL_AKSI['ganti_meriam']}' (Esc untuk batal)."
+        )
+        return
+    if nama in ("reset_semua_binding", "default_binding") and renderer is not None:
+        renderer.bindings = salin_default_bindings()
+        renderer.aksi_menunggu_binding = None
+        _simpan_pengaturan_kontrol(renderer, "Semua kontrol dikembalikan ke bawaan.")
+        if audio:
+            audio.mainkan("klik")
+        return
+    if nama == "tutup_pengaturan" and renderer is not None:
+        renderer.tampil_pengaturan = False
+        renderer.aksi_menunggu_binding = None
+        renderer.indeks_fokus = -1
+        if audio:
+            audio.mainkan("klik")
+        return
+    if nama == "mulai_endless" and renderer is not None:
+        state.ulang_game()
         renderer.tampil_briefing = False
         renderer.indeks_fokus = -1
         if effects:
@@ -61,11 +149,6 @@ def tangani_aksi_tombol(
         if audio:
             audio.mainkan("klik")
         return
-    if nama == "gerak" and effects is not None:
-        effects.toggle_gerak_tenang()
-        if audio:
-            audio.mainkan("klik")
-        return
     if nama == "suara" and audio is not None:
         audio.toggle()
         if audio.aktif:
@@ -81,23 +164,11 @@ def tangani_aksi_tombol(
             audio.mainkan("klik")
     elif nama == "pindah":
         state.pindah_meriam()
+    elif nama == "perbaiki_upgrade":
+        if state.aksi_perbaiki_atau_upgrade() and audio:
+            audio.mainkan("klik")
     elif nama == "target":
         state.ganti_target()
-        if audio:
-            audio.mainkan("klik")
-    elif nama == "akhiri":
-        if state.akhiri_giliran_pemain() and audio:
-            audio.mainkan("klik")
-    elif nama == "lanjut_level":
-        state.lanjut_level_berikut()
-        if effects:
-            effects.reset()
-        if audio:
-            audio.mainkan("klik")
-    elif nama == "ulang_level":
-        state.ulang_level()
-        if effects:
-            effects.reset()
         if audio:
             audio.mainkan("klik")
     elif nama == "ulang":
@@ -156,12 +227,16 @@ def _sinkronkan_efek(state: GameState, effects: EffectsSystem, audio: AudioManag
         "pindah": "pindah",
         "menang": "menang",
         "kalah": "kalah",
+        "kapal_muncul": "tembak_kapal",
     }
+    boom_dimainkan = False
     for ev in state.ambil_efek_baru():
         effects.proses_event(ev)
         nama_suara = peta_suara.get(ev.tipe)
-        if nama_suara:
+        if nama_suara and not (ev.tipe == "kapal_muncul" and boom_dimainkan):
             audio.mainkan(nama_suara)
+            if ev.tipe == "kapal_muncul":
+                boom_dimainkan = True
 
 
 def main() -> None:
@@ -175,8 +250,12 @@ def main() -> None:
     pygame.display.set_caption("Meriam Pantai - Pertahanan Artileri Numerik")
     clock = pygame.time.Clock()
 
-    state = GameState(mode_endless=True)
+    state = GameState()
     renderer = Renderer(screen)
+    renderer.bindings, pesan_pengaturan = muat_bindings()
+    if pesan_pengaturan:
+        print(pesan_pengaturan, file=sys.stderr)
+        renderer.pesan_pengaturan = pesan_pengaturan
     effects = EffectsSystem()
     audio = AudioManager()
 
@@ -254,10 +333,34 @@ def main() -> None:
                         state.ubah_kecepatan(event.y * 1.5)
 
             elif event.type == pygame.KEYDOWN:
-                if event.key == pygame.K_ESCAPE:
-                    if renderer.ada_modal_terbuka:
+                b = renderer.bindings
+                if renderer.tampil_pengaturan:
+                    if renderer.aksi_menunggu_binding is not None:
+                        _tangani_key_pengaturan(event.key, renderer)
+                    elif event.key == pygame.K_ESCAPE:
+                        tangani_aksi_tombol(state, "tutup_pengaturan", renderer, effects, audio)
+                    elif event.key == pygame.K_F6:
+                        arah = -1 if (pygame.key.get_mods() & pygame.KMOD_SHIFT) else 1
+                        renderer.geser_fokus(arah)
+                    elif event.key in (pygame.K_RETURN, pygame.K_SPACE):
+                        aksi_f = renderer.aksi_fokus_aktif()
+                        if aksi_f:
+                            tangani_aksi_tombol(state, aksi_f, renderer, effects, audio)
+                elif renderer.tampil_riwayat:
+                    if event.key == pygame.K_ESCAPE:
+                        tangani_aksi_tombol(state, "tutup_riwayat", renderer, effects, audio)
+                    elif event.key == pygame.K_F6:
+                        arah = -1 if (pygame.key.get_mods() & pygame.KMOD_SHIFT) else 1
+                        renderer.geser_fokus(arah)
+                    elif event.key in (pygame.K_RETURN, pygame.K_SPACE):
+                        aksi_f = renderer.aksi_fokus_aktif()
+                        if aksi_f:
+                            tangani_aksi_tombol(state, aksi_f, renderer, effects, audio)
+                elif event.key == pygame.K_ESCAPE:
+                    if renderer.tampil_briefing:
+                        pass  # panduan pra-tempur hanya bisa ditutup dengan memulai pertempuran
+                    elif renderer.ada_modal_terbuka:
                         renderer.tampil_inspector = False
-                        renderer.tampil_briefing = False
                         renderer.indeks_fokus = -1
                     else:
                         berjalan = False
@@ -268,55 +371,57 @@ def main() -> None:
                     if event.key in (pygame.K_RETURN, pygame.K_SPACE):
                         tangani_aksi_tombol(state, "mulai_endless", renderer, effects, audio)
                 elif renderer.tampil_inspector:
-                    if event.key in (pygame.K_i, pygame.K_h):
+                    if event.key == b["inspector"] or (event.key == pygame.K_h and pygame.K_h not in b.values()):
                         tangani_aksi_tombol(state, "tutup_modal", renderer, effects, audio)
                     elif event.key in (pygame.K_RETURN, pygame.K_SPACE):
                         aksi_f = renderer.aksi_fokus_aktif()
                         if aksi_f:
                             tangani_aksi_tombol(state, aksi_f, renderer, effects, audio)
-                elif event.key in (pygame.K_i, pygame.K_h):
+                elif event.key == b["inspector"] or (event.key == pygame.K_h and pygame.K_h not in b.values()):
                     tangani_aksi_tombol(state, "inspector", renderer, effects, audio)
-                elif event.key == pygame.K_r:
+                elif event.key == b["ulang"]:
                     tangani_aksi_tombol(state, "ulang", renderer, effects, audio)
-                elif state.fase == FASE_MENANG_LEVEL and event.key == pygame.K_RETURN:
-                    tangani_aksi_tombol(state, "lanjut_level", renderer, effects, audio)
-                elif state.fase in (FASE_MENANG_GAME, FASE_KALAH) and event.key == pygame.K_RETURN:
+                elif event.key == b["suara"]:
+                    tangani_aksi_tombol(state, "suara", renderer, effects, audio)
+                elif state.fase == FASE_KALAH and event.key == pygame.K_RETURN:
                     tangani_aksi_tombol(state, "ulang", renderer, effects, audio)
                 elif state.fase == FASE_GILIRAN_PEMAIN:
                     aksi_f = renderer.aksi_fokus_aktif()
                     if aksi_f and event.key == pygame.K_RETURN:
                         tangani_aksi_tombol(state, aksi_f, renderer, effects, audio)
-                    elif event.key == pygame.K_SPACE:
+                    elif event.key == b["tembak"]:
                         state.tembak_pemain()
-                    elif event.key == pygame.K_f:
+                    elif event.key == b["suar"]:
                         state.luncurkan_suar()
-                    elif event.key == pygame.K_m:
+                    elif event.key == b["sampel"]:
                         tangani_aksi_tombol(state, "sampel", renderer, effects, audio)
-                    elif event.key == pygame.K_p:
+                    elif event.key == b["ganti_meriam"]:
                         state.pindah_meriam()
-                    elif event.key == pygame.K_TAB:
+                    elif event.key == b["perbaiki_upgrade"]:
+                        tangani_aksi_tombol(state, "perbaiki_upgrade", renderer, effects, audio)
+                    elif event.key == b["target"]:
                         tangani_aksi_tombol(state, "target", renderer, effects, audio)
-                    elif event.key == pygame.K_RETURN:
-                        tangani_aksi_tombol(state, "akhiri", renderer, effects, audio)
                     elif pygame.K_1 <= event.key <= pygame.K_5:
                         state.pilih_ketinggian_suar(event.key - pygame.K_1)
                         audio.mainkan("klik")
 
         if state.fase == FASE_GILIRAN_PEMAIN and not renderer.ada_modal_terbuka:
+            b = renderer.bindings
             keys = pygame.key.get_pressed()
-            if keys[pygame.K_LEFT]:
+            if keys[b["sudut_turun"]]:
                 state.ubah_sudut(-28.0 * dt)
-            if keys[pygame.K_RIGHT]:
+            if keys[b["sudut_naik"]]:
                 state.ubah_sudut(28.0 * dt)
-            if keys[pygame.K_UP]:
+            if keys[b["v0_naik"]]:
                 state.ubah_kecepatan(24.0 * dt)
-            if keys[pygame.K_DOWN]:
+            if keys[b["v0_turun"]]:
                 state.ubah_kecepatan(-24.0 * dt)
 
-        state.update(dt, jeda_realtime=renderer.ada_modal_terbuka)
-        _sinkronkan_efek(state, effects, audio)
-        if not renderer.ada_modal_terbuka:
-            effects.update_ambient_kapal(state.kapal_hidup, state.angin_asli(0.0), dt)
+        if not renderer.tampil_briefing:
+            state.update(dt, jeda_realtime=renderer.ada_modal_terbuka)
+            _sinkronkan_efek(state, effects, audio)
+            if not renderer.ada_modal_terbuka:
+                effects.update_ambient_kapal(state.kapal_hidup, state.angin_asli(0.0), dt)
         effects.update(dt)
         renderer.gambar(state, mouse_pos, effects, suara_aktif=audio.aktif)
 
@@ -331,6 +436,8 @@ def main() -> None:
 
         pygame.display.flip()
 
+    if state._mc_eksekutor is not None:
+        state._mc_eksekutor.shutdown(wait=False)
     pygame.quit()
     sys.exit(0)
 
